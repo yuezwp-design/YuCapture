@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="__PKG__"
+    android:versionCode="__VC__"
+    android:versionName="0.1.0">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
+    <permission android:name="__PKG__.permission.PIP"
+        android:protectionLevel="signature"/>
+    <uses-permission android:name="__PKG__.permission.PIP"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+    <queries>
+        <intent><action android:name="android.intent.action.MAIN"/></intent>
+    </queries>
+    <application android:label="__LABEL__"
+        android:icon="@mipmap/__ICON__"
+        android:roundIcon="@mipmap/__ICON___round"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="true"
+        android:allowBackup="false"
+        android:supportsRtl="true">
+        <activity android:name="com.yuez.yucapture.MainActivity" android:exported="true"
+            android:supportsPictureInPicture="true" android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|smallestScreenSize|screenLayout">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        __DEV_ACTIVITY__
+        <service android:name="com.yuez.yucapture.CaptureService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="true"
+            android:foregroundServiceType="specialUse">
+            <intent-filter>
+                <action android:name="android.net.VpnService"/>
+            </intent-filter>
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local VPN packet capture for API debugging"/>
+        </service>
+        <provider android:name="com.yuez.yucapture.ShareProvider"
+            android:authorities="__PKG__.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true"/>
+    </application>
+</manifest>
