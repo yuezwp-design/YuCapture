@@ -39,4 +39,4 @@ Magisk/KernelSU 模块把 CA 挂载到系统信任库。模块做了共存合并
 
 ## 许可证
 
-MIT，见 LICENSE。部分功能思路参考开源项目 ProxyPin（Apache-2.0），独立实现。
+Apache-2.0，见 LICENSE。部分功能思路参考开源项目 ProxyPin（Apache-2.0），独立实现。
