@@ -74,6 +74,7 @@ public final class McpServer {
             }
         },"yc-mcp");
         t.setDaemon(true);t.start();
+        McpService.start(state.ctx);
     }
     public synchronized void stop(){
         running=false;
@@ -83,6 +84,7 @@ public final class McpServer {
             try{s.close();}catch(Exception ignored){}
         }
         active.clear();
+        McpService.stop(state.ctx);
     }
     void sleep(){try{Thread.sleep(50);}catch(Exception ignored){}}
     void handle(Socket s){
