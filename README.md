@@ -4,6 +4,12 @@ Android HTTP/HTTPS 抓包工具，纯本地运行，Java 原生实现。参考�
 
 作者：Yue · 官方群：565310763
 
+## 截图
+
+| 调试列表 | 请求详情 | 抽屉 | 未命名 | 安装证书 |
+|---|---|---|---|---|
+| ![调试列表](screenshots/01-home.png) | ![请求详情](screenshots/02-detail.png) | ![抽屉](screenshots/03-drawer.png) | ![未命名](screenshots/04-unnamed.png) | ![安装证书](screenshots/05-install-cert.png) |
+
 ## 功能
 
 - VpnService TUN 抓包：HTTP 明文、HTTPS SNI 解密、直通名单、QUIC 拦截回退 TCP
