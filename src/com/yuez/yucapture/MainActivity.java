@@ -17766,7 +17766,7 @@ public final class MainActivity extends Activity {
         LinearLayout pageScaffold = pageScaffold("使用说明", "YuCapture 0.1.0");
         pageScaffold.addView(this.ui.sectionTitle(this, "作者与官方群"));
         pageScaffold.addView(this.ui.menuRow(this, "seal", "作者", "Yue", () -> copy("author", "Yue")));
-        pageScaffold.addView(this.ui.menuRow(this, "chat", "FusionApp 官方群", "565310763", () -> {
+        pageScaffold.addView(this.ui.menuRow(this, "chat", "官方群", "565310763", () -> {
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW,
                     Uri.parse("mqqapi://card/show_pslcard?src_type=internal&version=1&uin=565310763&card_type=group&source=qrcode")));
