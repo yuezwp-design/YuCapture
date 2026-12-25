@@ -6,9 +6,9 @@ Android HTTP/HTTPS 抓包工具，纯本地运行，Java 原生实现。参考�
 
 ## 截图
 
-| 调试列表 | 请求详情 | 抽屉 | 未命名 | 安装证书 |
+| 调试 | 抽屉 | 未命名 | 安装证书 | 证书管理 |
 |---|---|---|---|---|
-| ![调试列表](screenshots/01-home.png) | ![请求详情](screenshots/02-detail.png) | ![抽屉](screenshots/03-drawer.png) | ![未命名](screenshots/04-unnamed.png) | ![安装证书](screenshots/05-install-cert.png) |
+| ![调试](screenshots/01-home.png) | ![抽屉](screenshots/02-drawer.png) | ![未命名](screenshots/03-unnamed.png) | ![安装证书](screenshots/04-install-cert.png) | ![证书管理](screenshots/05-cert.png) |
 
 ## 功能
 
