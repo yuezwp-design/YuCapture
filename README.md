@@ -1,48 +1,50 @@
 # YuCapture
 
-Android HTTP/HTTPS 抓包工具，纯本地运行，Java 原生实现。参考主流抓包工具的布局与交互，独立实现。
+English | [简体中文](README.zh-CN.md)
 
-作者：Yue · 官方群：565310763
+An Android HTTP/HTTPS packet capture tool. Fully on-device, native Java implementation. Layout and interaction inspired by mainstream capture tools, independently implemented.
 
-## 截图
+Author: Yue · Official QQ group: 565310763
 
-| 调试 | 抽屉 | 未命名 | 安装证书 | 证书管理 |
+## Screenshots
+
+| Debug | Drawer | Unnamed | Install Certificate | Certificates |
 |---|---|---|---|---|
-| ![调试](screenshots/01-home.png) | ![抽屉](screenshots/02-drawer.png) | ![未命名](screenshots/03-unnamed.png) | ![安装证书](screenshots/04-install-cert.png) | ![证书管理](screenshots/05-cert.png) |
+| ![Debug](screenshots/01-home.png) | ![Drawer](screenshots/02-drawer.png) | ![Unnamed](screenshots/03-unnamed.png) | ![Install Certificate](screenshots/04-install-cert.png) | ![Certificates](screenshots/05-cert.png) |
 
-| 菜单 | MCP 服务 | Root 证书 | 重写规则 |
+| Menu | MCP Server | Root Certificate | Rewrite Rules |
 |---|---|---|---|
-| ![菜单](screenshots/07-menu.jpg) | ![MCP](screenshots/08-mcp.jpg) | ![Root证书](screenshots/09-cert-root.jpg) | ![重写](screenshots/10-rewrite.jpg) |
+| ![Menu](screenshots/07-menu.jpg) | ![MCP](screenshots/08-mcp.jpg) | ![Root Certificate](screenshots/09-cert-root.jpg) | ![Rewrite Rules](screenshots/10-rewrite.jpg) |
 
-## 功能
+## Features
 
-- VpnService TUN 抓包：HTTP 明文、HTTPS SNI 解密、直通名单、QUIC 拦截回退 TCP
-- 局域网 HTTP + SOCKS5 代理、二级代理、反向代理
-- HTTP/2、WebSocket、SSE、gRPC 通用 wire 解码、MQTT 嗅探
-- 请求/响应详情：总览、原始、参数、请求头、Cookies、响应体格式化（JSON/XML/CSS/JS/HTML/Raw/Hex）、生成代码多语言
-- 改写规则：匹配、请求/响应分侧编辑、头/体替换、重定向、Map Remote/Local、屏蔽、弱网、脚本 DSL、断点
-- API 集合：手动发送、环境、Postman/HAR 导入导出、cURL 导入
-- MCP 本地服务：Streamable HTTP + legacy SSE，默认免令牌直连（令牌可选），后台保活+看门狗复活，供 AI 助手调用看记录、改规则、控制抓包
-- 屏蔽管理：按域名与 CSS/JS/图片/字体/音视频类型屏蔽
-- SSE 流式整理与 Chat 气泡视图
-- 证书管理：本机 CA、用户证书安装、Root/Magisk 系统证书（共存模块）
-- 收藏、历史、搜索筛选、域名分组、画中画悬浮窗、深浅双主题
+- VpnService TUN capture: plain HTTP, HTTPS SNI decryption, bypass list, QUIC blocking with TCP fallback
+- LAN HTTP + SOCKS5 proxy, upstream proxy, reverse proxy
+- HTTP/2, WebSocket, SSE, generic gRPC wire decoding, MQTT sniffing
+- Request/response details: overview, raw, parameters, headers, cookies, formatted bodies (JSON/XML/CSS/JS/HTML/Raw/Hex), code generation in multiple languages
+- Rewrite rules: matching, per-side request/response editing, header/body replacement, redirects, Map Remote/Local, blocking, network throttling, script DSL, breakpoints
+- API collections: manual sending, environments, Postman/HAR import/export, cURL import
+- Local MCP server: Streamable HTTP + legacy SSE, no token by default (optional token), background keep-alive with watchdog revival, so AI assistants can inspect records, edit rules, and control capture
+- Block management: block by domain and by CSS/JS/image/font/media type
+- SSE stream digest and Chat bubble view
+- Certificate management: on-device CA, user certificate install, Root/Magisk system certificate (coexistence module)
+- Favorites, history, search & filters, domain grouping, picture-in-picture floating window, light/dark themes
 
-## 能力上限（明示）
+## Limitations (stated plainly)
 
-- 普通第三方 App 在 Android 7+ 默认不信任用户证书：无 Root 时只能看域名/IP 并自动直通；装系统证书后可解密。
-- 证书锁定（pinning）的 App 即使 Root 也解不开，不做注入绕过。
-- gRPC 只有通用 wire 解码，无 reflection 命名解码。
-- QUIC/HTTP3 只拦截迫使回退 TCP，不解密。
+- On Android 7+, regular third-party apps do not trust user certificates by default: without root you only see domain/IP and traffic passes through; install a system certificate to decrypt.
+- Apps with certificate pinning cannot be decrypted even with root; no injection bypass is provided.
+- gRPC has generic wire decoding only, no reflection-based named decoding.
+- QUIC/HTTP3 is only blocked to force TCP fallback, not decrypted.
 
-## 系统证书模块风险
+## System certificate module risk
 
-Magisk/KernelSU 模块把 CA 挂载到系统信任库。模块做了共存合并与失败静默回滚设计，但**不能保证在所有机型上不卡开机、不能保证不被检测**。刷入前请确认安全模式入口并备份，只刷共存版；卡 Logo 超过 10 分钟强制重启进安全模式禁用模块。不确定就不要刷，用户证书也能抓信任它的应用。
+The Magisk/KernelSU module mounts the CA into the system trust store. It is designed for coexistence merging with silent rollback on failure, but **it cannot guarantee no boot hangs on every device, nor that it will not be detected**. Confirm your safe-mode entry and back up before flashing, flash only the coexistence build; if stuck on the logo for over 10 minutes, force-reboot into safe mode and disable the module. If unsure, do not flash — a user certificate still captures apps that trust it.
 
-## 构建
+## Build
 
-需要 Android SDK build-tools 35.0.0、platform android-36、BouncyCastle jars（bcprov/bcpkix/bcutil 放 `libs/`）。`./build.sh <versionCode>` 构建客户端；签名用你自己的 keystore，通过环境变量 `KEYSTORE`/`KEY_ALIAS`/`STORE_PASS`/`KEY_PASS` 传入，仓库不含任何签名文件。
+Requires Android SDK build-tools 35.0.0, platform android-36, and BouncyCastle jars (bcprov/bcpkix/bcutil in `libs/`). Run `./build.sh <versionCode>` to build the client; sign with your own keystore via the `KEYSTORE`/`KEY_ALIAS`/`STORE_PASS`/`KEY_PASS` environment variables. This repository contains no signing files.
 
-## 许可证
+## License
 
-Apache-2.0，见 LICENSE。部分功能思路参考开源项目 ProxyPin（Apache-2.0），独立实现。
+Apache-2.0, see LICENSE. Some feature ideas reference the open-source ProxyPin project (Apache-2.0); implementation is independent.
