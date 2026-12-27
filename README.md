@@ -8,13 +8,17 @@ Author: Yue · Official QQ group: 565310763
 
 ## Screenshots
 
-| Debug | Drawer | Unnamed | Install Certificate | Certificates |
-|---|---|---|---|---|
-| ![Debug](screenshots/01-home.png) | ![Drawer](screenshots/02-drawer.png) | ![Unnamed](screenshots/03-unnamed.png) | ![Install Certificate](screenshots/04-install-cert.png) | ![Certificates](screenshots/05-cert.png) |
-
-| Menu | MCP Server | Root Certificate | Rewrite Rules |
+| Debug | Drawer | Unnamed | Install Certificate |
 |---|---|---|---|
-| ![Menu](screenshots/07-menu.jpg) | ![MCP](screenshots/08-mcp.jpg) | ![Root Certificate](screenshots/09-cert-root.jpg) | ![Rewrite Rules](screenshots/10-rewrite.jpg) |
+| <img src="screenshots/01-home.png" alt="Debug" width="200"> | <img src="screenshots/02-drawer.png" alt="Drawer" width="200"> | <img src="screenshots/03-unnamed.png" alt="Unnamed" width="200"> | <img src="screenshots/04-install-cert.png" alt="Install Certificate" width="200"> |
+
+| Certificates | About | Menu | MCP Server |
+|---|---|---|---|
+| <img src="screenshots/05-cert.png" alt="Certificates" width="200"> | <img src="screenshots/06-about.png" alt="About" width="200"> | <img src="screenshots/07-menu.jpg" alt="Menu" width="200"> | <img src="screenshots/08-mcp.jpg" alt="MCP Server" width="200"> |
+
+| Root Certificate | Rewrite Rules |
+|---|---|
+| <img src="screenshots/09-cert-root.jpg" alt="Root Certificate" width="200"> | <img src="screenshots/10-rewrite.jpg" alt="Rewrite Rules" width="200"> |
 
 ## Features
 

@@ -8,13 +8,17 @@ Android HTTP/HTTPS 抓包工具，纯本地运行，Java 原生实现。参考�
 
 ## 截图
 
-| 调试 | 抽屉 | 未命名 | 安装证书 | 证书管理 |
-|---|---|---|---|---|
-| ![调试](screenshots/01-home.png) | ![抽屉](screenshots/02-drawer.png) | ![未命名](screenshots/03-unnamed.png) | ![安装证书](screenshots/04-install-cert.png) | ![证书管理](screenshots/05-cert.png) |
-
-| 菜单 | MCP 服务 | Root 证书 | 重写规则 |
+| 调试 | 抽屉 | 未命名 | 安装证书 |
 |---|---|---|---|
-| ![菜单](screenshots/07-menu.jpg) | ![MCP](screenshots/08-mcp.jpg) | ![Root证书](screenshots/09-cert-root.jpg) | ![重写](screenshots/10-rewrite.jpg) |
+| <img src="screenshots/01-home.png" alt="调试" width="200"> | <img src="screenshots/02-drawer.png" alt="抽屉" width="200"> | <img src="screenshots/03-unnamed.png" alt="未命名" width="200"> | <img src="screenshots/04-install-cert.png" alt="安装证书" width="200"> |
+
+| 证书管理 | 关于 | 菜单 | MCP 服务 |
+|---|---|---|---|
+| <img src="screenshots/05-cert.png" alt="证书管理" width="200"> | <img src="screenshots/06-about.png" alt="关于" width="200"> | <img src="screenshots/07-menu.jpg" alt="菜单" width="200"> | <img src="screenshots/08-mcp.jpg" alt="MCP 服务" width="200"> |
+
+| Root 证书 | 重写规则 |
+|---|---|
+| <img src="screenshots/09-cert-root.jpg" alt="Root 证书" width="200"> | <img src="screenshots/10-rewrite.jpg" alt="重写规则" width="200"> |
 
 ## 功能
 
