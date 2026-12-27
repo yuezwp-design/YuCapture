@@ -11,6 +11,7 @@ public final class Packets {
         public String srcIp(){return ipStr(src);} public String dstIp(){return ipStr(dst);}
     }
     public static String ipStr(byte[] a){
+        if(a==null)return "?";
         if(a.length==4)return (a[0]&0xff)+"."+(a[1]&0xff)+"."+(a[2]&0xff)+"."+(a[3]&0xff);
         try{return java.net.InetAddress.getByAddress(a).getHostAddress();}catch(Exception e){return "?";}
     }
@@ -50,7 +51,9 @@ public final class Packets {
             p.srcPort=u16(t,0); p.dstPort=u16(t,2);
             p.seq=u32(t,4); p.ack=u32(t,8);
             p.headerLen=((t[12]>>4)&0xf)*4; if(p.headerLen<20||p.headerLen>t.length)return null;
-            p.tcpFlags=t[13]&0x3f; p.window=u16(t,14);
+            // Full flag byte: masking 0x3f dropped ECE/CWR, breaking
+            // ECN negotiation through the TUN engine.
+            p.tcpFlags=t[13]&0xff; p.window=u16(t,14);
             // TCP options: find window scale (kind 3, len 3)
             for(int o=20;o+1<p.headerLen;){
                 int kind=t[o]&0xff;
@@ -66,7 +69,9 @@ public final class Packets {
         }else if(p.protocol==17){ // UDP
             if(t.length<8)return null;
             p.srcPort=u16(t,0); p.dstPort=u16(t,2);
-            int ulen=u16(t,4); int end=Math.min(t.length,Math.max(8,ulen));
+            int ulen=u16(t,4);
+            if(ulen<8||ulen>t.length)return null; // length inside header / past IP payload: malformed
+            int end=Math.min(t.length,ulen);
             p.payload=Arrays.copyOfRange(t,8,end);
         }
         return p;
@@ -95,6 +100,8 @@ public final class Packets {
         return wrapIp(src,dst,6,seg);
     }
     public static byte[] buildUdp(byte[] src,int srcPort,byte[] dst,int dstPort,byte[] payload){
+        if(payload==null)payload=new byte[0];
+        if(payload.length>65507)throw new IllegalArgumentException("UDP payload too large");
         byte[] seg=new byte[8+payload.length];
         put16(seg,0,srcPort); put16(seg,2,dstPort); put16(seg,4,seg.length);
         System.arraycopy(payload,0,seg,8,payload.length);
@@ -102,6 +109,10 @@ public final class Packets {
         return wrapIp(src,dst,17,seg);
     }
     public static byte[] wrapIp(byte[] src,byte[] dst,int proto,byte[] l4){
+        if(src==null||dst==null||l4==null||src.length!=dst.length
+                ||(src.length!=4&&src.length!=16))
+            throw new IllegalArgumentException("bad IP addresses");
+        if(l4.length>65515)throw new IllegalArgumentException("L4 too large for IP length field");
         if(src.length==4){
             byte[] p=new byte[20+l4.length];
             p[0]=0x45; put16(p,2,p.length); put16(p,4,(int)(System.nanoTime()&0xffff));

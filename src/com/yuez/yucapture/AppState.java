@@ -33,20 +33,53 @@ public final class AppState {
         proxy=new Proxy(store,ca);
         historyDir=new File(ctx.getFilesDir(),"history");
         loadSettings();
+        // One-time migration (2026-12-27): MCP token used to be
+        // auto-generated and mandatory. Default is now no-token direct
+        // connect, so clear the old auto token once; a token set after
+        // this migration is the user's explicit choice and is kept.
+        try{
+            if(!prefs().getBoolean("mcpNoTokenDefaultV1",false)){
+                store.settings.mcpToken="";
+                store.settings.mcpLan=false; // was LAN+old auto token: do not silently expose no-auth MCP on LAN after migration
+                prefs().edit().putBoolean("mcpNoTokenDefaultV1",true).apply();
+                saveSettings();
+            }
+        }catch(Exception ignored){}
         store.rules.load(historyDir);
         store.rules.breakpointsOn=prefs().getBoolean("bpOn",true);
         loadSslCerts();
         mcpServer=new McpServer(this);
         // MCP 重启恢复:上次开启且未手动关闭则自动拉起(仍受 API服务/局域网令牌门控)
         try{
-            if(prefs().getBoolean("mcpOn",false)
-                &&!(store.settings.mcpLan&&store.settings.mcpToken.isEmpty()))
+            if(prefs().getBoolean("mcpOn",false)){
                 mcpServer.start(18765);
-        }catch(Exception ignored){}
+                McpDiag.log(ctx,"app","进程创建自动拉起 MCP running="
+                    +mcpServer.running+" port="+mcpServer.port);
+            }
+        }catch(Exception e){
+            // vc857: was swallowed; a failed auto-start with no log
+            // read as "background MCP just doesn't connect".
+            McpDiag.log(ctx,"app","进程创建自动拉起 MCP 失败 "
+                +McpDiag.err(e)+"，30s 后看门狗重试");
+            try{McpBootReceiver.scheduleWatchdog(ctx,30000L);}
+            catch(Exception ignored){}
+        }
     }
     public static synchronized AppState get(Context c){
         if(inst==null)inst=new AppState(c);
         return inst;
+    }
+    /** Capped file read: a corrupt/huge cert file must not OOM startup. */
+    static byte[] readFileCapped(java.io.File f,int cap) throws java.io.IOException {
+        try(java.io.InputStream in=new java.io.FileInputStream(f)){
+            java.io.ByteArrayOutputStream o=new java.io.ByteArrayOutputStream();
+            byte[] buf=new byte[8192];int r;
+            while((r=in.read(buf))!=-1){
+                if(r>cap-o.size())throw new java.io.IOException("file too large: "+f.getName());
+                o.write(buf,0,r);
+            }
+            return o.toByteArray();
+        }
     }
     /** SSL证书: client p12 + extra trust CA from app-private files (set via cert page). */
     public void loadSslCerts(){
@@ -55,14 +88,14 @@ public final class AppState {
         try{
             java.io.File p12=new java.io.File(ctx.getFilesDir(),"ssl-client.p12");
             if(p12.exists()){
-                proxy.clientCertP12=java.nio.file.Files.readAllBytes(p12.toPath());
+                proxy.clientCertP12=readFileCapped(p12,1024*1024);
                 proxy.clientCertPassword=decryptSecret(prefs().getString("sslClientPass","")).toCharArray();
             }else{proxy.clientCertP12=null;proxy.clientCertPassword=null;}
         }catch(Exception e){store.log("客户端证书加载失败");proxy.clientCertP12=null;proxy.clientCertPassword=null;}
         try{
             java.io.File sp12=new java.io.File(ctx.getFilesDir(),"ssl-server.p12");
             if(sp12.exists()){
-                serverCertP12=java.nio.file.Files.readAllBytes(sp12.toPath());
+                serverCertP12=readFileCapped(sp12,1024*1024);
                 serverCertPassword=decryptSecretKey(prefs().getString("sslServerPass",""),"sslServerPass").toCharArray();
             }else{serverCertP12=null;serverCertPassword=null;}
         }catch(Exception e){store.log("服务端证书加载失败");serverCertP12=null;serverCertPassword=null;}
@@ -161,7 +194,8 @@ public final class AppState {
         s.blockQuic=p.getBoolean("blockQuic",true);
         s.groupByDomain=p.getBoolean("group",false);
         s.sslProfile=p.getString("sslProfile","全部拦截");
-        s.sslAllow=new CopyOnWriteArrayList<>(Arrays.asList(p.getString("sslAllow","*").split("\n")));
+        s.sslAllow=new CopyOnWriteArrayList<>();
+        for(String x:p.getString("sslAllow","*").split("\n"))if(!x.trim().isEmpty())s.sslAllow.add(x.trim());
         s.sslBypass=new CopyOnWriteArrayList<>();
         String bp=p.getString("sslBypass","");
         if(!bp.isEmpty())s.sslBypass.addAll(Arrays.asList(bp.split("\n")));
@@ -195,8 +229,9 @@ public final class AppState {
         s.swipeDelete=p.getBoolean("swipeDelete",true);s.codeColor=p.getBoolean("codeColor",true);s.urlHint=p.getBoolean("urlHint",true);s.pipOn=p.getBoolean("pipOn",true);if(!p.getBoolean("pipV2",false)){s.pipOn=true;p.edit().putBoolean("pipV2",true).putBoolean("pipOn",true).apply();}s.rawMode=p.getBoolean("rawMode",false);s.hiddenDetailTabs=p.getString("hiddenDetailTabs","");s.maxRecords=p.getInt("maxRecords",5000);
         s.mcpToken=decryptSecretKey(p.getString("mcpToken",""),"mcpToken");s.mcpLan=p.getBoolean("mcpLan",false);
         s.historyCacheDays=p.getInt("histCacheDays",30);s.hostsText=p.getString("hostsText","");s.mcpHttps=p.getBoolean("mcpHttps",false);s.mcpDisabledTools=p.getString("mcpDisabledTools","");
+        s.blockOn=p.getBoolean("blkOn",false);s.blockCss=p.getBoolean("blkCss",false);s.blockJs=p.getBoolean("blkJs",false);s.blockImage=p.getBoolean("blkImage",false);s.blockFont=p.getBoolean("blkFont",false);s.blockMedia=p.getBoolean("blkMedia",false);s.blockDomains=p.getString("blkDomains","");s.blockExts=p.getString("blkExts","");s.blockMode=p.getString("blkMode","403");
         s.apiFolders=new CopyOnWriteArrayList<>();String af=p.getString("apiFolders","");
-        if(!af.isEmpty())s.apiFolders.addAll(Arrays.asList(af.split("\n")));
+        if(!af.isEmpty())for(String x:af.split("\n")){String t=x.replace("\r","").trim();if(!t.isEmpty())s.apiFolders.add(t);}
         s.sslProfiles.clear();
         String sp=p.getString("sslProfiles","");
         if(!sp.isEmpty())for(String line:sp.split("\n")){
@@ -208,6 +243,9 @@ public final class AppState {
     }
     private final java.util.concurrent.ConcurrentHashMap<String,String> secretCache=
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** Reset: drop in-memory plaintext secret keys and decrypt-failure
+     *  marks so a reset really forgets credentials. */
+    public void clearSecretCache(){ secretCache.clear(); decryptFailed.clear(); }
     public void saveSettings(){
         Store.Settings s=store.settings;
         SharedPreferences.Editor e=prefs().edit();
@@ -234,7 +272,8 @@ public final class AppState {
          .putString("apiFolders",join(s.apiFolders))
          .putString("sslProfiles",sslProfilesText(s))
          .putString("theme",themeMode).putString("mode",mode)
-         .putString("hostsText",s.hostsText==null?"":s.hostsText);
+         .putString("hostsText",s.hostsText==null?"":s.hostsText)
+         .putBoolean("blkOn",s.blockOn).putBoolean("blkCss",s.blockCss).putBoolean("blkJs",s.blockJs).putBoolean("blkImage",s.blockImage).putBoolean("blkFont",s.blockFont).putBoolean("blkMedia",s.blockMedia).putString("blkDomains",s.blockDomains==null?"":s.blockDomains).putString("blkExts",s.blockExts==null?"":s.blockExts).putString("blkMode",s.blockMode==null?"403":s.blockMode);
         // Secrets: encryption failure keeps the previously stored value
         // instead of silently wiping the credential.
         String[][] secrets={{"accToken",s.accessToken},{"mcpToken",s.mcpToken},{"upPass",s.upstreamPass}};
@@ -245,6 +284,7 @@ public final class AppState {
                 decryptFailed.remove(sec[0]);
                 // cache: unchanged token reuses ciphertext, no KeyStore
                 // AES-GCM on every settings save / keystroke
+                if(secretCache.size()>8)secretCache.clear(); // keys hold plaintext
                 String enc=secretCache.get(sec[0]+"\0"+sec[1]);
                 if(enc==null){
                     enc=encryptSecret(sec[1]);
@@ -291,7 +331,16 @@ public final class AppState {
         }
         return v.split(legacySep,-1);
     }
-    static String join(List<String> l){StringBuilder s=new StringBuilder();for(String x:new ArrayList<>(l)){if(s.length()>0)s.append('\n');s.append(x);}return s.toString();}
+    static String join(List<String> l){
+        if(l==null)return "";
+        StringBuilder s=new StringBuilder();
+        for(String x:new ArrayList<>(l)){
+            if(x==null)continue; // never persist the literal "null"
+            if(s.length()>0)s.append('\n');
+            s.append(x);
+        }
+        return s.toString();
+    }
     public long historyBytes(){
         long n=0;File[] fs=historyDir.listFiles();
         if(fs!=null)for(File f:fs)n+=f.length();

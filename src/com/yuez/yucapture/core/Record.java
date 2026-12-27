@@ -31,6 +31,7 @@ public final class Record {
     public List<String[]> reqHeaders = new ArrayList<>();
     public List<String[]> respHeaders = new ArrayList<>();
     public List<String[]> respTrailers = new ArrayList<>(); // chunked/h2 trailers (gRPC status etc.)
+    public List<String[]> reqTrailers = new ArrayList<>();  // request trailers, kept apart from reqHeaders
     public boolean respBodyTruncated = false;
     public boolean reqBodyTruncated = false;
     public long reqBodyTotal = 0; // streamed large body: record keeps head cap only
@@ -67,7 +68,7 @@ public final class Record {
         r.certVersion=certVersion;r.certSigAlg=certSigAlg;
         r.certNotBefore=certNotBefore;r.certNotAfter=certNotAfter;
         r.reqHeaders=copyHeaders(reqHeaders);r.respHeaders=copyHeaders(respHeaders);
-        r.respTrailers=copyHeaders(respTrailers);
+        r.respTrailers=copyHeaders(respTrailers);r.reqTrailers=copyHeaders(reqTrailers);
         r.respBodyTruncated=respBodyTruncated;r.respBodyTotal=respBodyTotal;
         r.reqBodyTruncated=reqBodyTruncated;r.reqBodyTotal=reqBodyTotal;
         r.reqBody=reqBody==null?new byte[0]:reqBody.clone();
@@ -84,12 +85,14 @@ public final class Record {
         return out;
     }
     public String contentType() {
-        for (String[] h : respHeaders)
-            if (h[0].equalsIgnoreCase("Content-Type")) return h[1];
+        if (respHeaders != null) for (String[] h : respHeaders)
+            if (h != null && h.length > 1 && h[0] != null
+                    && h[0].equalsIgnoreCase("Content-Type"))
+                return h[1] == null ? "" : h[1];
         return "";
     }
     public long durationMs() {
-        return respEnd > 0 && reqStart > 0 ? respEnd - reqStart : 0;
+        return respEnd > 0 && reqStart > 0 && respEnd >= reqStart ? respEnd - reqStart : 0;
     }
     /** Request-send duration (reqStart -> reqEnd); 0 when unknown. */
     public long reqDurationMs() {
@@ -108,14 +111,24 @@ public final class Record {
         String u = url == null ? "" : url;
         int scheme = u.indexOf("://");
         if (scheme >= 0) {
-            int slash = u.indexOf('/', scheme + 3);
-            if (slash < 0) {
-                int q = u.indexOf('?', scheme + 3);
-                return q >= 0 ? "/" + u.substring(q) : "/";
+            // Authority ends at the first '/', '?' or '#': a slash
+            // inside the query/fragment is not the path start.
+            int auth = scheme + 3, end = u.length();
+            for (char c : new char[]{'/', '?', '#'}) {
+                int i = u.indexOf(c, auth);
+                if (i >= 0 && i < end) end = i;
             }
-            return u.substring(slash);
+            if (end >= u.length()) return "/";
+            char c = u.charAt(end);
+            if (c == '#') return "/";
+            String rest = u.substring(end);
+            int frag = rest.indexOf('#');
+            if (frag >= 0) rest = rest.substring(0, frag);
+            return c == '?' ? "/" + rest : rest;
         }
-        return u.isEmpty() ? "/" : u;
+        if (u.isEmpty()) return "/";
+        int frag = u.indexOf('#');
+        return frag >= 0 ? u.substring(0, frag) : u;
     }
     public String serverIp() { return ipOf(serverAddr); }
     public String clientIp() { return ipOf(clientAddr); }
@@ -137,38 +150,66 @@ public final class Record {
     /** Request head size: exact captured bytes, else estimated from headers. */
     public long reqHeaderSize() {
         if (reqHeadSize > 0) return reqHeadSize;
-        if (reqHeaders.isEmpty()) return 0;
+        if (reqHeaders == null || reqHeaders.isEmpty()) return 0;
         return estimateHeadSize(method + " " + path() + " HTTP/1.1", reqHeaders);
     }
     /** Response head size: exact captured bytes, else estimated from headers. */
     public long respHeaderSize() {
         if (respHeadSize > 0) return respHeadSize;
-        if (respHeaders.isEmpty()) return 0;
+        if (respHeaders == null || respHeaders.isEmpty()) return 0;
         return estimateHeadSize("HTTP/1.1 " + statusCode + " " + statusText, respHeaders);
     }
-    /** Start line + "Name: value" lines + blank line, CRLF counted. */
+    /** Start line + "Name: value" lines + blank line, CRLF counted.
+     *  UTF-8 byte lengths: char counts understated non-ASCII values. */
     public static long estimateHeadSize(String startLine, List<String[]> headers) {
-        long n = (startLine == null ? 0 : startLine.length()) + 2;
-        if (headers != null) for (String[] h : headers)
-            n += h[0].length() + 2 + (h.length > 1 && h[1] != null ? h[1].length() : 0) + 2;
+        long n = utf8Len(startLine) + 2;
+        if (headers != null) for (String[] h : headers) {
+            if (h == null || h.length == 0) continue;
+            n += utf8Len(h[0]) + 2
+               + (h.length > 1 ? utf8Len(h[1]) : 0) + 2;
+        }
         return n + 2;
+    }
+    static int utf8Len(String s) {
+        if (s == null) return 0;
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) n++;
+            else if (c < 0x800) n += 2;
+            else if (Character.isHighSurrogate(c)
+                    && i + 1 < s.length()
+                    && Character.isLowSurrogate(s.charAt(i + 1))) { n += 4; i++; }
+            else n += 3;
+        }
+        return n;
     }
     private static Boolean keepAliveOf(List<String[]> headers, boolean isRequest,
                                        String method, String protocol, int statusCode) {
-        String conn = null;
-        for (String[] h : headers)
-            if (h[0].equalsIgnoreCase("Connection")) conn = h[1];
-        if (conn != null) {
-            String c = conn.toLowerCase(Locale.ROOT);
-            if (c.contains("close")) return Boolean.FALSE;
-            if (c.contains("keep-alive")) return Boolean.TRUE;
-        }
+        boolean sawKeepAlive = false;
+        if (headers != null) for (String[] h : headers)
+            if (h != null && h.length > 1 && h[0] != null && h[1] != null
+                    && h[0].equalsIgnoreCase("Connection")) {
+                // All Connection lines count, close anywhere wins:
+                // keeping only the last line read a close+keep-alive
+                // pair as keep-alive.
+                for (String tok : h[1].toLowerCase(Locale.ROOT).split(",")) {
+                    tok = tok.trim();
+                    if (tok.equals("close")) return Boolean.FALSE;
+                    if (tok.equals("keep-alive")) sawKeepAlive = true;
+                }
+            }
+        if (sawKeepAlive) return Boolean.TRUE;
+        // HTTP/1.0 closes by default; only an explicit keep-alive
+        // token (handled above) keeps it open.
+        if (protocol != null && protocol.trim().equalsIgnoreCase("HTTP/1.0"))
+            return Boolean.FALSE;
         if (isRequest) {
             // Tunnel records carry no request headers: keep-alive unknown.
-            if (headers.isEmpty() || "CONNECT".equalsIgnoreCase(method)) return null;
+            if (headers == null || headers.isEmpty() || "CONNECT".equalsIgnoreCase(method)) return null;
             return Boolean.TRUE; // HTTP/1.1 / h2 default
         }
-        if (headers.isEmpty() && statusCode <= 0) return null;
+        if ((headers == null || headers.isEmpty()) && statusCode <= 0) return null;
         return Boolean.TRUE;
     }
     /** Request keep-alive; null when unknown (tunnel / no headers). */
@@ -182,6 +223,8 @@ public final class Record {
     static String sniffKind(byte[] b) {
         if (b == null || b.length == 0) return null;
         int i = 0;
+        if (b.length >= 3 && (b[0] & 0xff) == 0xEF && (b[1] & 0xff) == 0xBB
+                && (b[2] & 0xff) == 0xBF) i = 3; // UTF-8 BOM
         while (i < b.length && i < 64 && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t')) i++;
         if (i >= b.length) return null;
         if (b[i] == '<') {
@@ -195,13 +238,16 @@ public final class Record {
     }
     public String typeKind() {
         String ct = contentType().toLowerCase(Locale.ROOT);
-        if (ct.isEmpty()) for (String[] h : reqHeaders)
-            if (h[0].equalsIgnoreCase("Content-Type")) { ct = h[1].toLowerCase(Locale.ROOT); break; }
+        if (ct.isEmpty() && reqHeaders != null) for (String[] h : reqHeaders)
+            if (h != null && h.length > 1 && h[0] != null && h[1] != null
+                    && h[0].equalsIgnoreCase("Content-Type")) { ct = h[1].toLowerCase(Locale.ROOT); break; }
         int semi = ct.indexOf(';'); if (semi >= 0) ct = ct.substring(0, semi).trim();
-        if (state.equals("直通") || method.equals("CONNECT")) return "link";
+        if ("直通".equals(state) || "CONNECT".equals(method)) return "link";
         if (ct.startsWith("application/grpc")) return "grpc";
         if (ct.contains("event-stream")) return "SSE";
         if (ct.contains("json")) return "json";
+        if (ct.startsWith("image/")) return "img"; // svg+xml is an image
+        if (ct.contains("xhtml")) return "html";
         if (ct.contains("xml")) return "xml";
         if (ct.contains("javascript") || ct.contains("ecmascript") || ct.contains("css")) {
             String sniff = sniffKind(respBody);
@@ -209,7 +255,6 @@ public final class Record {
             return ct.contains("css") ? "css" : "JS";
         }
         if (ct.contains("html")) return "html";
-        if (ct.startsWith("image/")) return "img";
         if (ct.startsWith("video/") || ct.startsWith("audio/")) return "media";
         if (ct.startsWith("font/") || ct.contains("font")) return "file";
         // Extension fallback: ignore query/fragment, case-insensitive.
@@ -229,9 +274,15 @@ public final class Record {
             case "ico": case "bmp": case "avif": return "img";
             case "mp4": case "webm": case "mov": case "mp3": case "wav": case "ogg": return "media";
             case "txt": case "md": case "csv": case "log": return "text";
+            case "pdf": case "zip": case "gz": case "wasm": case "apk":
+            case "bin": case "exe": case "dmg": case "iso": return "file";
             default: break;
         }
         if (ct.startsWith("text/")) return "text";
+        if (ct.isEmpty() || ct.equals("application/octet-stream")) {
+            String sniff = sniffKind(respBody);
+            if (sniff != null) return sniff;
+        }
         if (ct.isEmpty() && ext.isEmpty()) return "globe";
         return "file";
     }

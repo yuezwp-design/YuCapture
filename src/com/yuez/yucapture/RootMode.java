@@ -62,7 +62,7 @@ public final class RootMode {
             +"    [ -f \"$d/disable\" ] && continue\n"
             +"    [ -f \"$d/remove\" ] && continue\n"
             +"    hit=\"\"\n"
-            +"    ls \"$d\"system/etc/security/cacerts/*.0 >/dev/null 2>&1 && hit=1\n"
+            +"    ls \"$d\"system/etc/security/cacerts/*.[0-9] >/dev/null 2>&1 && hit=1\n"
             +"    [ -z \"$hit\" ] && grep -qs cacerts \"$d\"post-fs-data.sh \"$d\"service.sh 2>/dev/null && hit=1\n"
             +"    if [ -z \"$hit\" ]; then case \"$id\" in *reqable*|*cacert*|*mitm*|*charles*|*fiddler*|*httpcanary*|*burp*) hit=1;; esac; fi\n"
             +"    [ -n \"$hit\" ] && CONFLICTS=\"$CONFLICTS $id\"\n"
@@ -108,6 +108,9 @@ public final class RootMode {
                 +"cat > "+mod+"/module.prop <<'EOF'\n"
                 +"id=yucapture-ca\nname=YuCapture CA\nversion=0.1.0\nversionCode=4\n"
                 +"author=YuCapture\ndescription=Install YuCapture root CA into system trust store\nEOF\n"
+                // Drop stale CA files from a previous CA generation:
+                // they would stay trusted alongside the new one.
+                +"for f in "+mod+"/system/etc/security/cacerts/*.[0-9]; do [ -f \"$f\" ] && [ \"${f##*/}\" != \""+name+"\" ] && rm -f \"$f\"; done\n"
                 +"cp -f "+tmp.getAbsolutePath()+" "+mod+"/system/etc/security/cacerts/"+name+"\n"
                 +"cp -f "+scriptF.getAbsolutePath()+" "+mod+"/post-fs-data.sh\n"
                 +"cp -f "+scriptF.getAbsolutePath()+" "+mod+"/service.sh\n"
@@ -143,7 +146,13 @@ public final class RootMode {
      * dependency at post-fs-data), SELinux system_file like stock cacerts.
      */
     public static String moduleMergeScript(String hashName){
-        return "#!/system/bin/sh\n"
+        // NOTE: tools/make_module.py carries the identical script;
+        // keep both in sync (batch9 found the tool had drifted to
+        // an older, less safe revision). All hash suffixes
+        // (*.0-*.9) merge, not just *.0: collision roots and other
+        // modules' .1 certs were dropped by the old glob.
+        return ""
+            +"#!/system/bin/sh\n"
             +"MODDIR=${0%/*}\n"
             +"OWN="+hashName+"\n"
             +"SRC=\"$MODDIR/system/etc/security/cacerts/$OWN\"\n"
@@ -151,7 +160,7 @@ public final class RootMode {
             +"grep -q 'BEGIN CERTIFICATE' \"$SRC\" 2>/dev/null || exit 0\n"
             +"APEX=/apex/com.android.conscrypt/cacerts\n"
             +"[ -d \"$APEX\" ] || exit 0\n"
-            +"ls \"$APEX\"/*.0 >/dev/null 2>&1 || exit 0\n"
+            +"ls \"$APEX\"/*.[0-9] >/dev/null 2>&1 || exit 0\n"
             +"REQ=\"$OWN\"\n"
             +"for base in /data/adb/modules /data/adb/modules_update; do\n"
             +"  [ -d \"$base\" ] || continue\n"
@@ -159,22 +168,22 @@ public final class RootMode {
             +"    [ -d \"$d\" ] || continue\n"
             +"    [ -f \"$d/disable\" ] && continue\n"
             +"    [ -f \"$d/remove\" ] && continue\n"
-            +"    for f in \"$d\"system/etc/security/cacerts/*.0; do\n"
+            +"    for f in \"$d\"system/etc/security/cacerts/*.[0-9]; do\n"
             +"      [ -f \"$f\" ] && grep -q 'BEGIN CERTIFICATE' \"$f\" 2>/dev/null && REQ=\"$REQ ${f##*/}\"\n"
             +"    done\n"
             +"  done\n"
             +"done\n"
             +"MISS=0\n"
             +"for n in $REQ; do [ -f \"$APEX/$n\" ] || MISS=1; done\n"
-            +"CNT=$(ls \"$APEX\"/*.0 2>/dev/null | wc -l)\n"
+            +"# Same filename can hold an OLD regenerated CA; existence alone\n"
+            +"# must not count as installed.\n"
+            +"cmp -s \"$SRC\" \"$APEX/$OWN\" 2>/dev/null || MISS=1\n"
+            +"CNT=$(ls \"$APEX\"/*.[0-9] 2>/dev/null | wc -l)\n"
             +"[ \"$MISS\" = 0 ] && [ \"$CNT\" -gt 10 ] 2>/dev/null && exit 0\n"
-            // Fresh dir per run: never clear a dir that may already be
-            // bind-mounted over APEX (service.sh second run) — clearing
-            // it would empty the live system trust store.
             +"DST=/dev/yc-cacerts-$$\n"
             +"mkdir -p \"$DST\" 2>/dev/null || { DST=/data/local/tmp/yc-cacerts-$$; mkdir -p \"$DST\" 2>/dev/null || exit 0; }\n"
-            +"cp -f \"$APEX\"/*.0 \"$DST\"/ 2>/dev/null || exit 0\n"
-            +"for f in /system/etc/security/cacerts/*.0; do\n"
+            +"cp -f \"$APEX\"/*.[0-9] \"$DST\"/ 2>/dev/null || exit 0\n"
+            +"for f in /system/etc/security/cacerts/*.[0-9]; do\n"
             +"  [ -f \"$f\" ] || continue\n"
             +"  n=${f##*/}; [ -f \"$DST/$n\" ] || cp -f \"$f\" \"$DST/$n\" 2>/dev/null\n"
             +"done\n"
@@ -184,37 +193,47 @@ public final class RootMode {
             +"    [ -d \"$d\" ] || continue\n"
             +"    [ -f \"$d/disable\" ] && continue\n"
             +"    [ -f \"$d/remove\" ] && continue\n"
-            +"    for f in \"$d\"system/etc/security/cacerts/*.0; do\n"
+            +"    for f in \"$d\"system/etc/security/cacerts/*.[0-9]; do\n"
             +"      [ -f \"$f\" ] || continue\n"
             +"      grep -q 'BEGIN CERTIFICATE' \"$f\" 2>/dev/null || continue\n"
             +"      n=${f##*/}\n"
             +"      if [ ! -f \"$DST/$n\" ]; then cp -f \"$f\" \"$DST/$n\" 2>/dev/null\n"
             +"      elif ! cmp -s \"$f\" \"$DST/$n\" 2>/dev/null; then\n"
-            +"        b=${n%.0}; i=1; done1=\"\"\n"
+            +"        b=${n%.*}; i=1\n"
             +"        while [ $i -lt 10 ]; do\n"
-            +"          if [ ! -f \"$DST/$b.$i\" ]; then cp -f \"$f\" \"$DST/$b.$i\" 2>/dev/null; done1=1; break; fi\n"
-            +"          cmp -s \"$f\" \"$DST/$b.$i\" 2>/dev/null && { done1=1; break; }\n"
+            +"          if [ ! -f \"$DST/$b.$i\" ]; then cp -f \"$f\" \"$DST/$b.$i\" 2>/dev/null; break; fi\n"
+            +"          cmp -s \"$f\" \"$DST/$b.$i\" 2>/dev/null && break\n"
             +"          i=$((i+1))\n"
             +"        done\n"
             +"      fi\n"
             +"    done\n"
             +"  done\n"
             +"done\n"
+            +"# Another module's cert may sit on our hash name with different\n"
+            +"# content; move it to a free suffix instead of overwriting it.\n"
+            +"if [ -f \"$DST/$OWN\" ] && ! cmp -s \"$SRC\" \"$DST/$OWN\" 2>/dev/null; then\n"
+            +"  b=${OWN%.*}; i=1\n"
+            +"  while [ $i -lt 10 ]; do\n"
+            +"    if [ ! -f \"$DST/$b.$i\" ]; then cp -f \"$DST/$OWN\" \"$DST/$b.$i\" 2>/dev/null; break; fi\n"
+            +"    i=$((i+1))\n"
+            +"  done\n"
+            +"fi\n"
             +"cp -f \"$SRC\" \"$DST/$OWN\" 2>/dev/null || exit 0\n"
-            +"N=$(ls \"$DST\"/*.0 2>/dev/null | wc -l)\n"
+            +"N=$(ls \"$DST\"/*.[0-9] 2>/dev/null | wc -l)\n"
             +"[ \"$N\" -gt 10 ] 2>/dev/null || exit 0\n"
-            +"[ -f \"$DST/$OWN\" ] || exit 0\n"
+            +"cmp -s \"$SRC\" \"$DST/$OWN\" 2>/dev/null || exit 0\n"
             +"chmod 755 \"$DST\" 2>/dev/null\n"
             +"chmod 644 \"$DST\"/* 2>/dev/null\n"
             +"chown 0:0 \"$DST\" \"$DST\"/* 2>/dev/null\n"
             +"chcon u:object_r:system_file:s0 \"$DST\" \"$DST\"/* 2>/dev/null\n"
             +"mount --bind \"$DST\" \"$APEX\" 2>/dev/null || exit 0\n"
-            +"M=$(ls \"$APEX\"/*.0 2>/dev/null | wc -l)\n"
-            +"if [ ! -f \"$APEX/$OWN\" ] || [ \"$M\" -le 10 ] 2>/dev/null; then\n"
+            +"M=$(ls \"$APEX\"/*.[0-9] 2>/dev/null | wc -l)\n"
+            +"if ! cmp -s \"$SRC\" \"$APEX/$OWN\" 2>/dev/null || [ \"$M\" -le 10 ] 2>/dev/null; then\n"
             +"  umount \"$APEX\" 2>/dev/null\n"
             +"  exit 0\n"
             +"fi\n"
-            +"exit 0\n";
+            +"exit 0\n"
+            ;
     }
     public static String modulePostFsData(String hashName){return moduleMergeScript(hashName);}
     public static boolean suAvailable(){
@@ -309,7 +328,7 @@ public final class RootMode {
             for(int i=0;i<4;i++){
                 for(String dir:new String[]{"/system/etc/security/cacerts","/apex/com.android.conscrypt/cacerts"}){
                     File f=new File(dir,base+"."+i);
-                    if(!f.exists())continue;
+                    if(!f.exists()||f.length()>65536)continue;
                     try{
                         String body=pemBody(new String(java.nio.file.Files.readAllBytes(f.toPath()),StandardCharsets.UTF_8));
                         if(body.equals(want))return true;
@@ -337,14 +356,16 @@ public final class RootMode {
                 script="set -e\n"
                     +"DST=/data/local/tmp/yc-cacerts-$$\n"
                     +"mkdir -p \"$DST\"\n"
-                    +"cp -f /apex/com.android.conscrypt/cacerts/* \"$DST\"/ 2>/dev/null || cp -f /system/etc/security/cacerts/* \"$DST\"/\n"
+                    +"cp -f /apex/com.android.conscrypt/cacerts/*.[0-9] \"$DST\"/ 2>/dev/null || cp -f /system/etc/security/cacerts/*.[0-9] \"$DST\"/\n"
+                    +"for d in /data/adb/modules/*/ /data/adb/modules_update/*/; do [ -f \"$d/disable\" ] && continue; [ -f \"$d/remove\" ] && continue; for f in \"$d\"system/etc/security/cacerts/*.[0-9]; do [ -f \"$f\" ] || continue; grep -q 'BEGIN CERTIFICATE' \"$f\" 2>/dev/null || continue; n=${f##*/}; if [ ! -f \"$DST/$n\" ]; then cp -f \"$f\" \"$DST/$n\" 2>/dev/null; elif ! cmp -s \"$f\" \"$DST/$n\" 2>/dev/null; then b=${n%.*}; i=1; while [ $i -lt 10 ]; do if [ ! -f \"$DST/$b.$i\" ]; then cp -f \"$f\" \"$DST/$b.$i\" 2>/dev/null; break; fi; cmp -s \"$f\" \"$DST/$b.$i\" 2>/dev/null && break; i=$((i+1)); done; fi; done done\n"
                     +"cp -f "+src+" \"$DST\"/"+name+"\n"
-                    +"for d in /data/adb/modules/*/ /data/adb/modules_update/*/; do [ -f \"$d/disable\" ] && continue; [ -f \"$d/remove\" ] && continue; for f in \"$d\"system/etc/security/cacerts/*.0; do [ -f \"$f\" ] && grep -q 'BEGIN CERTIFICATE' \"$f\" 2>/dev/null && cp -n \"$f\" \"$DST\"/ 2>/dev/null; done; done\n"
-                    +"N=$(ls \"$DST\"/*.0 2>/dev/null | wc -l); [ \"$N\" -gt 10 ]\n"
+                    +"N=$(ls \"$DST\"/*.[0-9] 2>/dev/null | wc -l); [ \"$N\" -gt 10 ]\n"
                     +"chmod 644 \"$DST\"/*\n"
                     +"chown 0:0 \"$DST\"/*\n"
                     +"chcon u:object_r:system_file:s0 \"$DST\"/* 2>/dev/null || true\n"
                     +"mount --bind \"$DST\" /apex/com.android.conscrypt/cacerts\n"
+                    +"M=$(ls /apex/com.android.conscrypt/cacerts/*.[0-9] 2>/dev/null | wc -l)\n"
+                    +"if ! cmp -s "+src+" /apex/com.android.conscrypt/cacerts/"+name+" || [ \"$M\" -le 10 ]; then umount /apex/com.android.conscrypt/cacerts 2>/dev/null; echo INSTALL_ROLLBACK; exit 1; fi\n"
                     +"echo INSTALLED "+name;
             }else{
                 script="set -e\n"
@@ -384,14 +405,14 @@ public final class RootMode {
                     +"APEX=/apex/com.android.conscrypt/cacerts\n"
                     +"DST=/dev/yc-cacerts-rm-$$\n"
                     +"mkdir -p \"$DST\" 2>/dev/null || { DST=/data/local/tmp/yc-cacerts-rm-$$; mkdir -p \"$DST\"; }\n"
-                    +"cp -f \"$APEX\"/*.0 \"$DST\"/ 2>/dev/null || cp -f /system/etc/security/cacerts/*.0 \"$DST\"/\n"
-                    +"for base in /data/adb/modules /data/adb/modules_update; do [ -d \"$base\" ] || continue; for d in \"$base\"/*/; do [ -d \"$d\" ] || continue; id=${d%/}; id=${id##*/}; [ \"$id\" = \"yucapture-ca\" ] && continue; [ -f \"$d/disable\" ] && continue; [ -f \"$d/remove\" ] && continue; for f in \"$d\"system/etc/security/cacerts/*.0; do [ -f \"$f\" ] && grep -q 'BEGIN CERTIFICATE' \"$f\" 2>/dev/null && cp -n \"$f\" \"$DST\"/ 2>/dev/null; done; done; done\n"
+                    +"cp -f \"$APEX\"/*.[0-9] \"$DST\"/ 2>/dev/null || cp -f /system/etc/security/cacerts/*.[0-9] \"$DST\"/\n"
+                    +"for base in /data/adb/modules /data/adb/modules_update; do [ -d \"$base\" ] || continue; for d in \"$base\"/*/; do [ -d \"$d\" ] || continue; id=${d%/}; id=${id##*/}; [ \"$id\" = \"yucapture-ca\" ] && continue; [ -f \"$d/disable\" ] && continue; [ -f \"$d/remove\" ] && continue; for f in \"$d\"system/etc/security/cacerts/*.[0-9]; do [ -f \"$f\" ] || continue; grep -q 'BEGIN CERTIFICATE' \"$f\" 2>/dev/null || continue; n=${f##*/}; if [ ! -f \"$DST/$n\" ]; then cp -f \"$f\" \"$DST/$n\" 2>/dev/null; elif ! cmp -s \"$f\" \"$DST/$n\" 2>/dev/null; then b=${n%.*}; i=1; while [ $i -lt 10 ]; do if [ ! -f \"$DST/$b.$i\" ]; then cp -f \"$f\" \"$DST/$b.$i\" 2>/dev/null; break; fi; cmp -s \"$f\" \"$DST/$b.$i\" 2>/dev/null && break; i=$((i+1)); done; fi; done done; done\n"
                     +"for f in \"$DST\"/"+base+".*; do [ -f \"$f\" ] || continue; cmp -s \"$f\" "+src+" && rm -f \"$f\"; done\n"
-                    +"N=$(ls \"$DST\"/*.0 2>/dev/null | wc -l); [ \"$N\" -gt 10 ]\n"
+                    +"N=$(ls \"$DST\"/*.[0-9] 2>/dev/null | wc -l); [ \"$N\" -gt 10 ]\n"
                     +"chmod 755 \"$DST\"; chmod 644 \"$DST\"/*; chown 0:0 \"$DST\" \"$DST\"/*\n"
                     +"chcon u:object_r:system_file:s0 \"$DST\" \"$DST\"/* 2>/dev/null || true\n"
                     +"mount --bind \"$DST\" \"$APEX\"\n"
-                    +"M=$(ls \"$APEX\"/*.0 2>/dev/null | wc -l)\n"
+                    +"M=$(ls \"$APEX\"/*.[0-9] 2>/dev/null | wc -l)\n"
                     +"if [ \"$M\" -le 10 ]; then umount \"$APEX\" 2>/dev/null; echo REMOVE_ROLLBACK; exit 1; fi\n"
                     +"for f in \"$APEX\"/"+base+".*; do [ -f \"$f\" ] || continue; if cmp -s \"$f\" "+src+"; then umount \"$APEX\" 2>/dev/null; echo REMOVE_STILL_PRESENT; exit 1; fi; done\n"
                     +"echo REMOVED "+name;
@@ -431,7 +452,9 @@ public final class RootMode {
                 +"ui_print \"- Reboot to apply; disable/remove module to restore\"\n"
                 +"ui_print \"- 可与其他证书模块共存:开机合并全部CA到同一系统证书库\"\n"
                 +"ui_print \"- 卡开机恢复:安全模式(Magisk自动禁用模块/KernelSU连按音量减)禁用本模块,或 Recovery 删除 /data/adb/modules/yucapture-ca;脚本fail-safe失败自动放弃挂载不卡开机\"\n"
-                +"set_perm_recursive $MODPATH/system 0 0 0755 0644\n");
+                +"set_perm_recursive $MODPATH/system 0 0 0755 0644\n"
+                +"set_perm $MODPATH/post-fs-data.sh 0 0 0755\n"
+                +"set_perm $MODPATH/service.sh 0 0 0755\n");
             put(z,"META-INF/com/google/android/update-binary",
                 "#!/sbin/sh\n"
                 +"umask 022\n"

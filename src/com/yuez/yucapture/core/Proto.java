@@ -17,17 +17,25 @@ public final class Proto {
         while (off + 5 <= body.length && sb.length() < maxBytes) {
             long flen = ((body[off + 1] & 0xFFL) << 24) | ((body[off + 2] & 0xFFL) << 16)
                     | ((body[off + 3] & 0xFFL) << 8) | (body[off + 4] & 0xFFL);
+            if (body[off] != 0 && body[off] != 1) break; // gRPC flag must be 0/1
             if (flen > body.length - off - 5) break; // not framed / truncated
             frame++;
             sb.append("— gRPC 帧 ").append(frame)
               .append(body[off] != 0 ? "（压缩）" : "")
               .append("，").append(flen).append(" 字节 —\n");
-            if (body[off] == 0)
-                decodeMessage(body, off + 5, (int) flen, 0, sb, maxBytes);
+            if (body[off] == 0) {
+                // A message that fails part-way used to show its valid
+                // prefix fields as if the whole frame decoded.
+                if (!decodeMessage(body, off + 5, (int) flen, 0, sb, maxBytes))
+                    sb.append("  （本帧不是合法 protobuf，以上为截断/畸形前的部分字段）\n");
+            }
             else
                 sb.append("  （压缩帧未解压，下方 Hex 查看）\n");
             off += 5 + (int) flen;
         }
+        if (frame > 0 && off < body.length)
+            sb.append("— 尾随 ").append(body.length - off)
+              .append(" 字节未解析（截断或非 gRPC 数据）—\n");
         if (frame == 0) {
             // raw protobuf without gRPC framing
             StringBuilder raw = new StringBuilder();
@@ -44,11 +52,13 @@ public final class Proto {
         int pos = off, end = off + len, fields = 0;
         while (pos < end) {
             long[] tag = varint(b, pos, end);
-            if (tag == null) return fields > 0 && depth > 0;
+            if (tag == null) return false; // truncated tag: not a valid message
             pos = (int) tag[1];
             long field = tag[0] >>> 3;
             int wire = (int) (tag[0] & 7);
-            if (field <= 0 || field > (1 << 29)) return false;
+            // Max field is 2^29-1; 19000-19999 are reserved by protobuf.
+            if (field <= 0 || field > (1 << 29) - 1) return false;
+            if (field >= 19000 && field <= 19999) return false;
             indent(sb, depth);
             sb.append('#').append(field).append(' ');
             switch (wire) {
@@ -128,6 +138,7 @@ public final class Proto {
         int shift = 0;
         while (pos < end && shift < 70) {
             int cur = b[pos++] & 0xFF;
+            if (shift == 63 && (cur & 0x7E) != 0) return null; // overflow bits
             result |= (long) (cur & 0x7F) << shift;
             if ((cur & 0x80) == 0) return new long[]{result, pos};
             shift += 7;
@@ -139,15 +150,21 @@ public final class Proto {
         if (len == 0) return "";
         if (len > 512) return null;
         try {
-            String s = new String(b, off, len, StandardCharsets.UTF_8);
+            String s;
+            try {
+                s = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(b, off, len)).toString();
+            } catch (Exception e) { return null; }
             for (int i = 0; i < s.length(); i++) {
                 char c = s.charAt(i);
                 if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') return null;
-                if (c == 0xFFFD) return null;
+                if (c == 0x7F || (c >= 0x80 && c <= 0x9F)) return null;
             }
-            // round-trip check rejects invalid UTF-8 that decoded lossily
-            if (s.getBytes(StandardCharsets.UTF_8).length != len) return null;
-            return s.length() > 200 ? s.substring(0, 200) + "…" : s;
+            String esc = s.replace("\\", "\\\\").replace("\"", "\\\"")
+                    .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
+            return esc.length() > 200 ? esc.substring(0, 200) + "…" : esc;
         } catch (Exception e) {
             return null;
         }

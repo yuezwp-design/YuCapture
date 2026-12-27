@@ -14,6 +14,8 @@ public final class CaptureService extends VpnService {
     public static final String ACTION_STOP="com.yuez.yucapture.STOP";
     public static final String ACTION_REFRESH="com.yuez.yucapture.REFRESH";
     private ParcelFileDescriptor tun;
+    private final java.util.concurrent.ConcurrentHashMap<Integer,String[]> uidAppCache=
+        new java.util.concurrent.ConcurrentHashMap<>();
     private TunEngine engine;
     private AppState state;
 
@@ -37,7 +39,12 @@ public final class CaptureService extends VpnService {
     }
     private void startCapture(){
         if(state.capturing)return;
-        startForeground(1,notification("正在启动…"));
+        try{
+            if(Build.VERSION.SDK_INT>=29)startForeground(1,notification("正在启动…"),ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);else startForeground(1,notification("正在启动…"));
+        }catch(Exception e){
+            try{state.store.log("前台服务启动被系统拒绝: "+e);}catch(Exception ignored){}
+            stopSelf();return;
+        }
         try{
             // LAN bind only in proxy mode; VPN mode stays loopback-only
             // (localOnly setting can still force loopback in proxy mode).
@@ -91,6 +98,7 @@ public final class CaptureService extends VpnService {
                 engine=new TunEngine(tun,state.proxy,this,this::resolveApp);
                 engine.start();
             }
+            uidAppCache.clear();
             state.capturing=true;
             state.captureStart=System.currentTimeMillis();
             startPeriodicSave();
@@ -100,7 +108,7 @@ public final class CaptureService extends VpnService {
             state.capturing=false;
             cleanup();
             NotificationManager nm=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);
-            nm.notify(2,notification("启动失败："+friendlyError(e)));
+            nm.notify(3,notification("启动失败："+friendlyError(e)));
             state.store.notifyChanged();
             stopSelf();
         }
@@ -135,8 +143,10 @@ public final class CaptureService extends VpnService {
         state.store.recordPaused=false;
         cleanup(); // stop traffic first so in-flight records settle
         if(was){
-            // save off main thread (large session disk IO)
-            Runnable save=state.store.sessionSaver(state.historyDir);
+            // Shallow snapshot only on this (main) thread; deep copy +
+            // disk IO in the saver thread.
+            Runnable save=state.store.asyncSessionSaver(state.historyDir,
+                state.store.currentSessionId,new ArrayList<>(state.store.records));
             new Thread(save,"yc-save").start();
         }
         state.store.notifyChanged();
@@ -157,7 +167,9 @@ public final class CaptureService extends VpnService {
         Thread st=saveThread; if(st!=null)st.interrupt();
         cleanup();state.capturing=false;state.vpnProtector=null;
         if(was){
-            new Thread(state.store.sessionSaver(state.historyDir),"yc-save-destroy").start();
+            new Thread(state.store.asyncSessionSaver(state.historyDir,
+                state.store.currentSessionId,new ArrayList<>(state.store.records)),
+                "yc-save-destroy").start();
             state.store.notifyChanged();
         }
         // Drop protector closures so a dead service is not retained by Proxy.
@@ -198,6 +210,13 @@ public final class CaptureService extends VpnService {
             return new String[]{pkg,pkg};
         }catch(Exception e){return null;}
     }
+    private volatile long lastResolveLogAt=0;
+    private void resolveLog(String msg){
+        // Per-connection failures must not flood the debug log.
+        long now=System.currentTimeMillis();
+        if(now-lastResolveLogAt<10000)return;
+        lastResolveLogAt=now;state.store.log(msg);
+    }
     private String[] resolveApp(int protocol,String srcIp,int srcPort,String dstIp,int dstPort){
         try{
             ConnectivityManager cm=(ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
@@ -205,11 +224,15 @@ public final class CaptureService extends VpnService {
                     new InetSocketAddress(InetAddress.getByName(srcIp),srcPort),
                     new InetSocketAddress(InetAddress.getByName(dstIp),dstPort));
             if(uid>0){
+                String[] cached=uidAppCache.get(uid);
+                if(cached!=null)return cached;
                 PackageManager pm=getPackageManager();
                 String[] pkgs=pm.getPackagesForUid(uid);
                 if(pkgs!=null&&pkgs.length>0){
                     ApplicationInfo ai=pm.getApplicationInfo(pkgs[0],0);
-                    return new String[]{String.valueOf(pm.getApplicationLabel(ai)),pkgs[0]};
+                    String[] hit=new String[]{String.valueOf(pm.getApplicationLabel(ai)),pkgs[0]};
+                    if(uidAppCache.size()>512)uidAppCache.clear();
+                    uidAppCache.put(uid,hit);return hit;
                 }
                 // Hidden-from-query apps (e.g. KernelSU): getPackagesForUid
                 // can return null; fall back to launcher-query uid scan,
@@ -220,8 +243,11 @@ public final class CaptureService extends VpnService {
                     for(android.content.pm.ResolveInfo ri:pm.queryIntentActivities(li,0)){
                         if(ri.activityInfo==null||ri.activityInfo.applicationInfo==null)continue;
                         ApplicationInfo ai=ri.activityInfo.applicationInfo;
-                        if(ai.uid==uid)
-                            return new String[]{String.valueOf(pm.getApplicationLabel(ai)),ai.packageName};
+                        if(ai.uid==uid){
+                            String[] hit=new String[]{String.valueOf(pm.getApplicationLabel(ai)),ai.packageName};
+                            if(uidAppCache.size()>512)uidAppCache.clear();
+                            uidAppCache.put(uid,hit);return hit;
+                        }
                     }
                 }catch(Exception ignored){}
                 try{
@@ -234,13 +260,13 @@ public final class CaptureService extends VpnService {
                         }catch(Exception e){return new String[]{pkg,pkg};}
                     }
                 }catch(Exception ignored){}
-                state.store.log("应用解析 uid="+uid+" pkgs=null 已走兜底");
+                resolveLog("应用解析 uid="+uid+" pkgs=null 已走兜底");
                 String[] one=singleSelectedApp();
                 if(one!=null)return one;
                 return new String[]{"UID "+uid,""};
             }
-            state.store.log("应用解析 uid="+uid+" 无效");
-        }catch(Exception e){state.store.log("应用解析异常 "+e);}
+            resolveLog("应用解析 uid="+uid+" 无效");
+        }catch(Exception e){resolveLog("应用解析异常 "+e);}
         String[] one=singleSelectedApp();
         if(one!=null)return one;
         return new String[]{"",""};

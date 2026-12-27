@@ -6,6 +6,9 @@ import android.view.View;
 import java.util.*;
 /** Draws Lucide-style stroke icons from the embedded path table (24 grid). */
 public final class IconView extends View {
+    // vc829: parsed paths cached process-wide; onDraw used to
+    // re-tokenize and re-parse the SVG path on every frame.
+    private static final Map<String,Path> PATH_CACHE=new java.util.concurrent.ConcurrentHashMap<>();
     private String name; private int color; private final float strokeDp;
     public IconView(Context c,String name,int color,float sizeDp){
         super(c);this.name=name;this.color=color;this.strokeDp=2.35f; // bold-stroke glyphs
@@ -25,7 +28,7 @@ public final class IconView extends View {
         p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);
         cv.save();cv.scale(scale,scale);
         for(String part:parts){
-            if(part.startsWith("P:"))cv.drawPath(parsePath(part.substring(2)),p);
+            if(part.startsWith("P:"))cv.drawPath(PATH_CACHE.computeIfAbsent(part.substring(2),IconView::parsePath),p);
             else if(part.startsWith("C:")){
                 String[] v=part.substring(2).split(",");
                 cv.drawCircle(f(v[0]),f(v[1]),f(v[2]),p);

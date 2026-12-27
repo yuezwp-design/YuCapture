@@ -20,6 +20,20 @@ public final class Http2Client {
         List<String[]> writeTo(BodySink sink) throws IOException;
     }
     public interface BodySink { void write(byte[] b, int off, int len) throws IOException; }
+    /** Streaming response callbacks (vc831 batch5): head/data arrive
+     *  live instead of buffering to END_STREAM, so server-streaming
+     *  gRPC and SSE without an Accept: text/event-stream request
+     *  header no longer hang until the stream ends. When a listener
+     *  is set the body is NOT retained (Response.body stays empty,
+     *  bodyTotal still counts) and the 32MB buffered cap does not
+     *  apply -- the caller captures what it needs. Callbacks run on
+     *  the reader thread; blocking there applies flow-control
+     *  backpressure because WINDOW_UPDATE is sent after onData. */
+    public interface Listener {
+        void onHead(int status, List<String[]> headers) throws IOException;
+        void onData(byte[] b, int off, int len) throws IOException;
+    }
+    private volatile Listener listener;
 
     public static final class Response {
         public int status;
@@ -43,6 +57,16 @@ public final class Http2Client {
     private volatile boolean endStreamSeen = false;
     private volatile long lastFrameAt = System.currentTimeMillis();
     private volatile String rstError = null;
+    private volatile int headStatus = 0;
+    /** True once the server sent a final response that makes further
+     *  upload pointless (status >= 300, END_STREAM, RST or error):
+     *  the upload pump must stop instead of blocking exchange()
+     *  forever while the client waits for that response (batchF H5).
+     *  A 2xx head keeps uploading (full-duplex streaming). */
+    public boolean shouldStopUpload() {
+        return endStreamSeen || rstError != null || readError != null
+                || headStatus >= 300;
+    }
 
     // response state (stream 1)
     private final CountDownLatch done = new CountDownLatch(1);
@@ -58,6 +82,12 @@ public final class Http2Client {
 
     public Response exchange(String method, String scheme, String authority, String path,
                              List<String[]> headers, BodySource bodySource) throws Exception {
+        return exchange(method, scheme, authority, path, headers, bodySource, null);
+    }
+    public Response exchange(String method, String scheme, String authority, String path,
+                             List<String[]> headers, BodySource bodySource,
+                             Listener listener) throws Exception {
+        this.listener = listener;
         response = new Response();
         // client preface + SETTINGS (initial window 1MB, no push)
         synchronized (writeLock) {
@@ -80,7 +110,8 @@ public final class Http2Client {
         hs.add(new String[]{":scheme", scheme});
         hs.add(new String[]{":authority", authority});
         hs.add(new String[]{":path", path == null || path.isEmpty() ? "/" : path});
-        for (String[] h : headers) {
+        if (headers != null) for (String[] h : headers) {
+            if (h == null || h.length < 2 || h[0] == null) continue;
             String n = h[0].toLowerCase(Locale.ROOT);
             if (n.equals("host") || n.equals("connection") || n.equals("keep-alive")
                     || n.equals("transfer-encoding") || n.equals("proxy-connection")
@@ -94,9 +125,14 @@ public final class Http2Client {
         writeHeaderBlock(1, block, noBody);
         if (!noBody) {
             List<String[]> reqTrailers = bodySource.writeTo(this::writeData);
-            if (reqTrailers != null && !reqTrailers.isEmpty()) {
+            if (shouldStopUpload() && (endStreamSeen || rstError != null
+                    || readError != null)) {
+                // Server already finished/reset the stream: sending
+                // trailers or DATA END_STREAM now is a protocol error.
+            } else if (reqTrailers != null && !reqTrailers.isEmpty()) {
                 List<String[]> ts = new ArrayList<>();
                 for (String[] t : reqTrailers) {
+                    if (t == null || t.length < 2 || t[0] == null) continue;
                     String tn = t[0].toLowerCase(Locale.ROOT);
                     if (tn.startsWith(":") || tn.equals("host")
                             || tn.equals("content-length") || tn.equals("connection")
@@ -127,6 +163,9 @@ public final class Http2Client {
         int pos = off, end = off + len;
         while (pos < end) {
             int chunk;
+            if (shouldStopUpload() && (endStreamSeen || rstError != null
+                    || readError != null))
+                throw new IOException("h2 early response");
             synchronized (flowLock) {
                 long deadline = System.currentTimeMillis() + 60000;
                 while (!closed && (connSendWindow <= 0 || streamSendWindow <= 0)) {
@@ -171,6 +210,8 @@ public final class Http2Client {
         ByteArrayOutputStream body = new ByteArrayOutputStream();
         ByteArrayOutputStream headerBlock = new ByteArrayOutputStream();
         boolean headersDone = false;
+        boolean trailersSeen = false;
+        boolean expectContinuation = false;
         boolean pendingEndStream = false; // END_STREAM seen, awaiting CONTINUATION
         long headerBytesTotal = 0; int interimCount = 0;
         try {
@@ -185,8 +226,19 @@ public final class Http2Client {
                 byte[] payload = readN(len);
                 if (payload == null) break;
                 lastFrameAt = System.currentTimeMillis();
+                // PUSH_PROMISE: we advertise ENABLE_PUSH=0. Ignoring it
+                // (the old default) left its header block's CONTINUATIONs
+                // to be misparsed as response trailers.
+                if (type == 0x5) throw new IOException("h2 PUSH_PROMISE despite ENABLE_PUSH=0");
+                if (expectContinuation && !(type == 0x9 && streamId == 1))
+                    throw new IOException("h2 frame interleaved in header block");
+                if (!expectContinuation && type == 0x9)
+                    throw new IOException("h2 unexpected CONTINUATION");
                 switch (type) {
                     case 0x4: // SETTINGS
+                        if (streamId != 0) throw new IOException("h2 SETTINGS on stream " + streamId);
+                        if ((flags & 0x1) != 0 && len != 0) throw new IOException("h2 SETTINGS ACK with payload");
+                        if (len % 6 != 0) throw new IOException("h2 SETTINGS length not multiple of 6");
                         if ((flags & 0x1) == 0) {
                             synchronized (flowLock) {
                                 for (int i = 0; i + 6 <= payload.length; i += 6) {
@@ -194,10 +246,17 @@ public final class Http2Client {
                                     int val = ((payload[i + 2] & 0xff) << 24)
                                             | ((payload[i + 3] & 0xff) << 16)
                                             | ((payload[i + 4] & 0xff) << 8) | (payload[i + 5] & 0xff);
-                                    if (id == 0x4 && val >= 0) {
+                                    if (id == 0x2 && val != 0 && val != 1)
+                                        throw new IOException("h2 bad ENABLE_PUSH " + val);
+                                    if (id == 0x4) {
+                                        if (val < 0) throw new IOException("h2 INITIAL_WINDOW_SIZE too large");
                                         streamSendWindow += val - peerInitialWindow;
+                                        if (streamSendWindow > Integer.MAX_VALUE)
+                                            throw new IOException("h2 stream window overflow");
                                         peerInitialWindow = val;
-                                    } else if (id == 0x5 && val >= 16384 && val <= 16777215) {
+                                    } else if (id == 0x5) {
+                                        if (val < 16384 || val > 16777215)
+                                            throw new IOException("h2 bad MAX_FRAME_SIZE " + val);
                                         peerMaxFrame = val;
                                     }
                                 }
@@ -207,22 +266,45 @@ public final class Http2Client {
                         }
                         break;
                     case 0x8: // WINDOW_UPDATE
-                        if (payload.length >= 4) {
+                        if (payload.length != 4) throw new IOException("h2 WINDOW_UPDATE length " + payload.length);
+                        {
                             int inc = ((payload[0] & 0x7f) << 24) | ((payload[1] & 0xff) << 16)
                                     | ((payload[2] & 0xff) << 8) | (payload[3] & 0xff);
-                            if (inc > 0) synchronized (flowLock) {
-                                if (streamId == 0) connSendWindow += inc;
-                                else if (streamId == 1) streamSendWindow += inc;
+                            if (inc <= 0) throw new IOException("h2 WINDOW_UPDATE increment 0");
+                            synchronized (flowLock) {
+                                if (streamId == 0) {
+                                    connSendWindow += inc;
+                                    if (connSendWindow > Integer.MAX_VALUE)
+                                        throw new IOException("h2 connection window overflow");
+                                } else if (streamId == 1) {
+                                    streamSendWindow += inc;
+                                    if (streamSendWindow > Integer.MAX_VALUE)
+                                        throw new IOException("h2 stream window overflow");
+                                }
                                 flowLock.notifyAll();
                             }
                         }
                         break;
                     case 0x6: // PING
+                        if (streamId != 0 || len != 8) throw new IOException("h2 bad PING");
                         if ((flags & 0x1) == 0) writeFrame(0x6, 0x1, 0, payload);
+                        break;
+                    case 0x2: // PRIORITY
+                        if (streamId == 0 || len != 5) throw new IOException("h2 bad PRIORITY");
                         break;
                     case 0x1: // HEADERS
                     case 0x9: { // CONTINUATION
                         if (streamId != 1) break;
+                        // Trailers must carry END_STREAM and be final;
+                        // a header block after the final head without it
+                        // used to merge into trailers and DATA kept
+                        // flowing into the body afterwards.
+                        if (type == 0x1 && headersDone) {
+                            if (trailersSeen || (flags & 0x1) == 0)
+                                throw new IOException("h2 trailers without END_STREAM");
+                            trailersSeen = true;
+                        }
+                        expectContinuation = (flags & 0x4) == 0;
                         byte[] block = type == 0x1
                                 ? stripPadding(payload, flags, true) : payload;
                         if (headerBlock.size() + block.length > 262144
@@ -234,10 +316,20 @@ public final class Http2Client {
                             List<String[]> decoded = decoder.decode(headerBlock.toByteArray());
                             headerBlock.reset();
                             int stCode = 0;
-                            for (String[] h : decoded)
-                                if (h[0].equals(":status"))
-                                    try { stCode = Integer.parseInt(h[1]); }
-                                    catch (Exception ignored) {}
+                            if (!headersDone) {
+                                // Exactly one :status, 3 digits, 100-599:
+                                // duplicates last-won and "+200"/"0200"/
+                                // "99" parsed as a real status before.
+                                int stCount = 0; String stRaw = null;
+                                for (String[] h : decoded)
+                                    if (h[0].equals(":status")) { stCount++; stRaw = h[1]; }
+                                if (stCount != 1 || stRaw == null
+                                        || !stRaw.matches("[0-9]{3}"))
+                                    throw new IOException("h2 bad :status " + stRaw);
+                                stCode = Integer.parseInt(stRaw);
+                                if (stCode < 100 || stCode > 599)
+                                    throw new IOException("h2 bad :status " + stRaw);
+                            }
                             if (!headersDone && stCode >= 100 && stCode < 200
                                     && stCode != 101) {
                                 if (++interimCount > 16)
@@ -245,6 +337,7 @@ public final class Http2Client {
                                 // 103 Early Hints etc: wait for final head
                             } else if (!headersDone) {
                                 headersDone = true;
+                                headStatus = stCode;
                                 for (String[] h : decoded) {
                                     if (h[0].equals(":status")) {
                                         try { response.status = Integer.parseInt(h[1]); }
@@ -257,6 +350,9 @@ public final class Http2Client {
                                         if(response.headers.size()<512)response.headers.add(h);
                                     }
                                 }
+                                if (listener != null)
+                                    listener.onHead(response.status,
+                                            new ArrayList<>(response.headers));
                             } else {
                                 for (String[] h : decoded)
                                     if (!h[0].startsWith(":")) if(response.trailers.size()<512)response.trailers.add(h);
@@ -275,13 +371,20 @@ public final class Http2Client {
                     }
                     case 0x0: { // DATA
                         if (streamId != 1) break;
+                        if (!headersDone) throw new IOException("h2 DATA before HEADERS");
+                        if (trailersSeen) throw new IOException("h2 DATA after trailers");
                         byte[] data = stripPadding(payload, flags, false);
                         response.bodyTotal += data.length;
-                        if (response.bodyTotal > maxBodyBytes) {
-                            response.truncated = true;
-                            throw new java.io.IOException("h2 response body too large: >" + maxBodyBytes);
+                        if (listener != null) {
+                            if (data.length > 0)
+                                listener.onData(data, 0, data.length);
+                        } else {
+                            if (response.bodyTotal > maxBodyBytes) {
+                                response.truncated = true;
+                                throw new java.io.IOException("h2 response body too large: >" + maxBodyBytes);
+                            }
+                            body.write(data, 0, data.length);
                         }
-                        body.write(data, 0, data.length);
                         if (len > 0) {
                             writeFrame(0x8, 0, 0, Http2.int32(len));
                             writeFrame(0x8, 0, 1, Http2.int32(len));
@@ -292,6 +395,7 @@ public final class Http2Client {
                         break;
                     }
                     case 0x3: // RST_STREAM
+                        if (streamId == 0 || len != 4) throw new IOException("h2 bad RST_STREAM");
                         if (streamId == 1) {
                             int code = payload.length >= 4
                                     ? ((payload[0] & 0xff) << 24) | ((payload[1] & 0xff) << 16)
@@ -302,6 +406,7 @@ public final class Http2Client {
                         }
                         break;
                     case 0x7: // GOAWAY
+                        if (streamId != 0 || len < 8) throw new IOException("h2 bad GOAWAY");
                         finish(body);
                         return;
                     default:
@@ -321,17 +426,17 @@ public final class Http2Client {
         response.body = body.toByteArray();
         if (response.bodyTotal > response.body.length) response.truncated = true;
     }
-    private byte[] stripPadding(byte[] payload, int flags, boolean headers) {
+    private byte[] stripPadding(byte[] payload, int flags, boolean headers) throws IOException {
         int off = 0, pad = 0;
         if ((flags & 0x8) != 0) {
-            if (payload.length < 1) return new byte[0];
+            if (payload.length < 1) throw new IOException("h2 padded frame empty");
             pad = payload[0] & 0xff;
             off = 1;
         }
         if (headers && (flags & 0x20) != 0) off += 5;
-        if (off > payload.length) return new byte[0];
-        int end = Math.max(off, payload.length - pad);
-        return Arrays.copyOfRange(payload, off, end);
+        if (off > payload.length || pad > payload.length - off)
+            throw new IOException("h2 padding exceeds frame length");
+        return Arrays.copyOfRange(payload, off, payload.length - pad);
     }
     private void writeSetting(ByteArrayOutputStream o, int id, int val) {
         o.write((id >> 8) & 0xff); o.write(id & 0xff);

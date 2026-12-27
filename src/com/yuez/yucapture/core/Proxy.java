@@ -49,10 +49,16 @@ public final class Proxy {
     /** Every live client/origin/relay socket, so stop() can force-close
      *  connections whose threads are blocked in read(). */
     private final Set<Socket> active = ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.atomic.AtomicInteger trackCount =
+            new java.util.concurrent.atomic.AtomicInteger();
     private <T extends Socket> T track(T s) {
         if (s != null) {
             active.add(s);
-            if (active.size() > 512) active.removeIf(Socket::isClosed);
+            // Prune closed sockets only every 256 tracks: removeIf on
+            // every accept past 512 open sockets was an O(n) scan per
+            // connection under exactly the load that fills the set.
+            if (active.size() > 512 && (trackCount.incrementAndGet() & 255) == 0)
+                active.removeIf(Socket::isClosed);
         }
         return s;
     }
@@ -157,7 +163,14 @@ public final class Proxy {
         stopReverse();
         if (!store.settings.reverseOn) { reverseStatus = ""; return; }
         StringBuilder status = new StringBuilder();
+        int reverseCount = 0;
         for (String line : store.settings.reverseRules.split("\n")) {
+            // Each rule pins a listener socket + accept thread; an
+            // unbounded pasted list would exhaust both.
+            if (reverseCount >= 32) {
+                status.append("\n反向代理规则超过 32 条，其余已忽略");
+                break;
+            }
             line = line.trim();
             if (line.isEmpty()) continue;
             try {
@@ -188,7 +201,7 @@ public final class Proxy {
                 boolean wildcard = lanMode && !store.settings.localOnly;
                 ss.bind(wildcard ? new InetSocketAddress(listenPort)
                         : new InetSocketAddress(InetAddress.getByName("127.0.0.1"), listenPort));
-                reverseServers.add(ss);
+                reverseServers.add(ss); reverseCount++;
                 final String fScheme = scheme, fHost = host, fPrefix = prefix;
                 final int fPort = port;
                 Thread t = new Thread(() -> {
@@ -259,7 +272,7 @@ public final class Proxy {
         generation++; // in-flight delayed requests must not forward after stop
         store.rules.releaseAll("中断"); // stop: do not forward after capture ends
         try { if (server != null) server.close(); } catch (IOException ignored) {}
-        server = null; boundPort = 0;
+        server = null; boundPort = 0; requestedPort = 0;
         // Force-close every active client/origin/relay socket so threads
         // blocked in read() (tunnels, WS, keep-alive) actually exit.
         // The pool itself is not shut down: this Proxy is reused across
@@ -304,10 +317,149 @@ public final class Proxy {
             || (o1 == 198 && (o2 == 18 || o2 == 19)) // benchmarking
             || o1 >= 240;                    // reserved / broadcast
     }
+    /** Unwrap IPv4-mapped / NAT64 forms to the embedded IPv4 bytes. */
+    private static byte[] unwrapV4(InetAddress a){
+        byte[] b=a.getAddress();
+        if(b.length==16){
+            boolean mapped=true;
+            for(int i=0;i<10;i++)if(b[i]!=0)mapped=false;
+            if((mapped&&b[10]==(byte)0xff&&b[11]==(byte)0xff)
+                    ||(b[0]==0x00&&b[1]==0x64&&b[2]==(byte)0xff&&b[3]==(byte)0x9b))
+                return new byte[]{b[12],b[13],b[14],b[15]};
+        }
+        return b;
+    }
+    /** 198.18/15 benchmarking (Clash/surge fake-IP) and 100.64/10 CGNAT:
+     *  these are how a fake-IP DNS answers public names, so they must NOT
+     *  trigger the private-target upstream bypass -- bypassing dialed the
+     *  fake address directly and the secondary proxy never saw the
+     *  connection (batchF H1). They stay "private" for direct-dial SSRF
+     *  purposes; only the upstream-bypass decision excludes them. */
+    static boolean isFakeIpOrCgnatAddr(InetAddress a){
+        byte[] b=unwrapV4(a);
+        if(b.length!=4)return false;
+        int o1=b[0]&0xff,o2=b[1]&0xff;
+        return (o1==198&&(o2==18||o2==19))||(o1==100&&o2>=64&&o2<=127);
+    }
+    /** Secondary-proxy config error, or null when usable. Exact type
+     *  match only: a lowercase "socks5" / imported junk type used to
+     *  silently become HTTP CONNECT, and an empty host silently became
+     *  a direct connection (batchF H2, fail-closed like Sender).
+     *  "HTTP" is the legacy spelling of "HTTP CONNECT". */
+    static String upstreamConfigError(Store.Settings st){
+        if(st==null||st.upstreamHost==null||st.upstreamHost.trim().isEmpty())
+            return "已选择二级代理，但未配置上游主机";
+        if(st.upstreamPort<1||st.upstreamPort>65535)
+            return "二级代理端口无效: "+st.upstreamPort;
+        if(!"SOCKS5".equals(st.upstreamType)
+                &&!"HTTP CONNECT".equals(st.upstreamType)
+                &&!"HTTP".equals(st.upstreamType))
+            return "二级代理类型无效: "+st.upstreamType+"（只能是 SOCKS5 / HTTP CONNECT）";
+        return null;
+    }
+    static boolean upstreamUsable(Store.Settings st){
+        return st!=null&&st.upstreamOn&&upstreamConfigError(st)==null;
+    }
+    /** Accept-Encoding to send upstream: the decodable subset (gzip /
+     *  deflate) of what the client accepted. Absent header means any
+     *  encoding is acceptable (RFC 9110), so both are offered; a client
+     *  that accepted neither (identity, br-only, gzip;q=0, ...) gets
+     *  identity upstream so it never receives a refused encoding. */
+    public static String upstreamAcceptEncoding(String clientAe) {
+        if (clientAe == null || clientAe.trim().isEmpty())
+            return "gzip, deflate";
+        java.util.Map<String, Double> q = new java.util.HashMap<>();
+        for (String part : clientAe.split(",")) {
+            String[] seg = part.trim().split(";");
+            if (seg.length == 0 || seg[0].trim().isEmpty()) continue;
+            double v = 1.0;
+            for (int i = 1; i < seg.length; i++) {
+                String p = seg[i].trim().toLowerCase(Locale.ROOT);
+                if (p.startsWith("q=")) {
+                    try { v = Double.parseDouble(p.substring(2)); }
+                    catch (Exception ignored) { v = 0; }
+                }
+            }
+            q.put(seg[0].trim().toLowerCase(Locale.ROOT), v);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String enc : new String[]{"gzip", "deflate"}) {
+            Double v = q.get(enc);
+            if (v == null) v = q.get("*");
+            if (v != null && v > 0) {
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(enc);
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : "identity";
+    }
+    /** True when host is localhost or resolves to any private address.
+     *  Used to refuse LAN-client CONNECT/SOCKS5 before the success reply
+     *  is sent (vc828: clients got "200 Connection Established" / SOCKS
+     *  success, then a dead tunnel, for SSRF-guarded targets). Unknown
+     *  hosts return false; DNS failure is reported by the caller and
+     *  connectOrigin re-checks at dial time. */
+    public static boolean hostResolvesPrivate(String host) {
+        if (host == null || host.trim().isEmpty()) return true;
+        String h = host.trim();
+        if (h.startsWith("[") && h.endsWith("]"))
+            h = h.substring(1, h.length() - 1);
+        if (h.equalsIgnoreCase("localhost")
+                || h.toLowerCase(Locale.ROOT).endsWith(".localhost"))
+            return true;
+        try {
+            for (InetAddress a : InetAddress.getAllByName(h))
+                if (isPrivateAddr(a)) return true;
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    private boolean ssrfBlocked(String host) {
+        if (!Boolean.TRUE.equals(nonlocalClient.get())) return false;
+        Store.Settings st = store.settings;
+        if (upstreamUsable(st)) {
+            // The upstream dials by name: fake-IP/CGNAT answers from the
+            // local resolver are not the real target and must not block
+            // (batchF H1); true private / localhost still block. A name
+            // only the upstream can resolve passes here and is judged
+            // again in connectOrigin.
+            String h = host == null ? "" : host.trim();
+            if (h.startsWith("[") && h.endsWith("]"))
+                h = h.substring(1, h.length() - 1);
+            if (h.isEmpty() || h.equalsIgnoreCase("localhost")
+                    || h.toLowerCase(Locale.ROOT).endsWith(".localhost"))
+                return true;
+            try {
+                for (InetAddress a : InetAddress.getAllByName(h))
+                    if (isPrivateAddr(a) && !isFakeIpOrCgnatAddr(a)) return true;
+                return false;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        // Hosts mapping is what will actually be dialed direct: a public
+        // name mapped to loopback/private must block LAN clients here,
+        // before the CONNECT 200 / SOCKS success reply (batchF H3).
+        String hostsIp = st.hostsResolve(host);
+        if (hostsIp != null) {
+            try { return isPrivateAddr(InetAddress.getByName(hostsIp)); }
+            catch (Exception e) { return true; }
+        }
+        return hostResolvesPrivate(host);
+    }
     private Socket connectOrigin(String host, int port) throws IOException {
         Store.Settings st = store.settings;
         boolean ssrfExempt = (host.toLowerCase(Locale.ROOT) + ":" + port)
                 .equals(reverseTarget.get());
+        // Fail closed (batchF H2): upstream switched on but misconfigured
+        // must error, never silently dial direct -- even for private
+        // targets that would have bypassed a working upstream. The
+        // user-configured reverse target never uses the upstream.
+        if (st.upstreamOn && !ssrfExempt) {
+            String cfgErr = upstreamConfigError(st);
+            if (cfgErr != null) throw new IOException(cfgErr);
+        }
         if (!ssrfExempt && Boolean.TRUE.equals(nonlocalClient.get())
                 && (host.equalsIgnoreCase("localhost"))) {
             throw new IOException("已拦截：局域网客户端不能访问本机地址");
@@ -318,11 +470,23 @@ public final class Proxy {
             try {
                 InetAddress[] resolved = InetAddress.getAllByName(host);
                 boolean anyPrivate = false;
-                for (InetAddress a : resolved) if (isPrivateAddr(a)) anyPrivate = true;
+                for (InetAddress a : resolved)
+                    if (isPrivateAddr(a)
+                            && !(upstreamUsable(st) && isFakeIpOrCgnatAddr(a)))
+                        anyPrivate = true;
                 if (anyPrivate || resolved.length == 0)
                     throw new IOException("已拦截：局域网客户端不能访问本机/内网地址 " + host);
             } catch (java.net.UnknownHostException e) {
-                if (st.upstreamOn && !st.upstreamHost.isEmpty()) {
+                String hostsIp0 = st.hostsResolve(host);
+                if (hostsIp0 != null && !upstreamUsable(st)) {
+                    // Name exists only in the Hosts mapping: judge the
+                    // mapped address, not DNS (batchF H1/H3).
+                    InetAddress ha;
+                    try { ha = InetAddress.getByName(hostsIp0); }
+                    catch (Exception bad) { throw e; }
+                    if (isPrivateAddr(ha))
+                        throw new IOException("已拦截：局域网客户端不能访问本机/内网地址 " + host);
+                } else if (upstreamUsable(st)) {
                     // Name only resolvable upstream: still block literal
                     // private IPs / localhost spellings.
                     if (host.equalsIgnoreCase("localhost")
@@ -336,24 +500,32 @@ public final class Proxy {
             }
         }
         boolean bypassUpstream = ssrfExempt;
-        if (!bypassUpstream && st.upstreamOn && !st.upstreamHost.isEmpty()) {
+        if (!bypassUpstream && upstreamUsable(st)) {
             // Private/loopback targets must not be handed to a secondary
             // upstream (it would resolve/connect inside its own network).
+            // Fake-IP (198.18/15) and CGNAT (100.64/10) answers are how
+            // fake-IP DNS names public hosts: they go to the upstream by
+            // name, never bypass to a direct dial of the fake address.
             try {
                 for (InetAddress a : InetAddress.getAllByName(host))
-                    if (isPrivateAddr(a)) { bypassUpstream = true; break; }
+                    if (isPrivateAddr(a) && !isFakeIpOrCgnatAddr(a)) {
+                        bypassUpstream = true; break;
+                    }
             } catch (java.net.UnknownHostException ignored) {}
             if (host.equalsIgnoreCase("localhost")) bypassUpstream = true;
         }
-        if (!bypassUpstream && st.upstreamOn && !st.upstreamHost.isEmpty()) {
+        if (!bypassUpstream && upstreamUsable(st)) {
             Socket s = track(new Socket());
             try {
                 if (protector != null && !protector.protect(s)) throw new IOException("protect failed");
                 setTimeout(s, SO_TIMEOUT_MS);
-                s.connect(new InetSocketAddress(st.upstreamHost, st.upstreamPort), 15000);
+                s.connect(new InetSocketAddress(st.upstreamHost.trim(), st.upstreamPort), 15000);
                 s.setTcpNoDelay(true);
-                if (st.upstreamType.equals("SOCKS5")) socks5Handshake(st, s, host, port);
-                else httpConnectHandshake(st, s, host, port);
+                if ("SOCKS5".equals(st.upstreamType)) socks5Handshake(st, s, host, port);
+                else if ("HTTP CONNECT".equals(st.upstreamType)
+                        || "HTTP".equals(st.upstreamType))
+                    httpConnectHandshake(st, s, host, port);
+                else throw new IOException("二级代理类型无效: " + st.upstreamType);
                 return s;
             } catch (IOException | RuntimeException e) {
                 closeQuiet(s); // handshake failure must not leak the socket
@@ -362,6 +534,12 @@ public final class Proxy {
         }
         String hostsIp = st.hostsResolve(host);
         if (hostsIp != null) {
+            // LAN clients must not ride a Hosts mapping into this
+            // device's loopback/private services (batchF H3); the
+            // user-configured reverse target stays exempt.
+            if (!ssrfExempt && Boolean.TRUE.equals(nonlocalClient.get())
+                    && isPrivateAddr(InetAddress.getByName(hostsIp)))
+                throw new IOException("已拦截：局域网客户端不能访问本机/内网地址 " + host);
             // Hosts 映射优先于 DNS（SNI/Host 头仍用原域名）
             Socket s = track(new Socket());
             try {
@@ -553,11 +731,63 @@ public final class Proxy {
                         if(port<1||port>65535)throw new NumberFormatException();}
                     catch(Exception e){writeBadRequest(out);client.close();return;}
                 }
-                // Resolve before 200: unreachable host gets 502, not a
-                // fake established tunnel that dies on first byte.
-                try{InetAddress.getAllByName(host);}
-                catch(Exception e){
+                // 屏蔽管理-域名: refuse CONNECT itself (works even when
+                // the host is on the decrypt-bypass list). The configured
+                // block mode applies here too, not just in the HTTP stage:
+                // disconnect = cut with no bytes, empty = established
+                // tunnel that immediately EOFs (empty response), else 403.
+                if (store.settings.blockDomainHit(host)) {
+                    store.settings.blockHits++;
+                    String bmode=store.settings.blockMode==null?"403"
+                        :store.settings.blockMode.trim();
+                    Record br = store.newRecord();
+                    br.method="CONNECT"; br.scheme="https"; br.host=host;
+                    br.url="https://"+host+(port==443?"":":"+port);
+                    br.protocol="TLS"; br.state="失败";
+                    br.statusCode=bmode.equals("empty")?200:403;
+                    br.statusText=bmode.equals("empty")?"OK":"Forbidden";
+                    br.note="屏蔽管理-域名 "+host
+                        +(bmode.equals("disconnect")?"（断开连接）"
+                          :bmode.equals("empty")?"（空响应）":"");
+                    br.reqStart=System.currentTimeMillis(); br.respEnd=br.reqStart;
+                    if (store.shouldRecord(host)) store.add(br);
+                    if (bmode.equals("disconnect")) {
+                        client.close(); return;
+                    }
+                    out.write((bmode.equals("empty")
+                        ?"HTTP/1.1 200 Connection Established\r\n\r\n"
+                        :"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush(); client.close(); return;
+                }
+                // Misconfigured secondary proxy: 502 before the 200,
+                // never a fake established tunnel / silent direct (H2).
+                if (store.settings.upstreamOn
+                        && upstreamConfigError(store.settings) != null) {
                     out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+                        .getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();client.close();return;
+                }
+                // Resolve before 200: unreachable host gets 502, not a
+                // fake established tunnel that dies on first byte. Skip
+                // the local lookup when the upstream will resolve by
+                // name or a Hosts mapping applies: upstream-only and
+                // Hosts-only names must not 502 here, and local DNS
+                // must not leak names the upstream was meant to hide.
+                if (!upstreamUsable(store.settings)
+                        && store.settings.hostsResolve(host) == null) {
+                    try{InetAddress.getAllByName(host);}
+                    catch(Exception e){
+                        out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+                            .getBytes(StandardCharsets.ISO_8859_1));
+                        out.flush();client.close();return;
+                    }
+                }
+                // SSRF guard before the 200: a LAN client CONNECTing to
+                // this device's loopback/private services must get a
+                // refusal, not an established-then-dead tunnel.
+                if (ssrfBlocked(host)) {
+                    out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
                         .getBytes(StandardCharsets.ISO_8859_1));
                     out.flush();client.close();return;
                 }
@@ -609,6 +839,11 @@ public final class Proxy {
             boolean ok = pass.equals(st.accessToken) || user.equals(st.accessToken);
             out.write(new byte[]{1, (byte) (ok ? 0 : 1)}); out.flush();
             if (!ok) { client.close(); return; }
+        } else if (!hasNoAuth) {
+            // Client offered no no-auth method: selecting 0 anyway is a
+            // protocol violation strict clients reject (vc828 batch2).
+            out.write(new byte[]{5, (byte) 0xff}); out.flush();
+            client.close(); return;
         } else {
             out.write(new byte[]{5, 0}); out.flush();
         }
@@ -633,9 +868,24 @@ public final class Proxy {
         if (cmd != 1) {
             out.write(new byte[]{5, 7, 0, 1, 0,0,0,0, 0,0}); out.flush(); client.close(); return;
         }
-        try{InetAddress.getAllByName(host);}
-        catch(Exception e){
-            out.write(new byte[]{5, 4, 0, 1, 0,0,0,0, 0,0}); out.flush(); client.close(); return;
+        if (store.settings.upstreamOn
+                && upstreamConfigError(store.settings) != null) {
+            out.write(new byte[]{5, 1, 0, 1, 0,0,0,0, 0,0});
+            out.flush(); client.close(); return;
+        }
+        // Same skip as CONNECT: upstream/Hosts-resolved names must not
+        // fail the local pre-resolve (batchF H1).
+        if (!upstreamUsable(store.settings)
+                && store.settings.hostsResolve(host) == null) {
+            try{InetAddress.getAllByName(host);}
+            catch(Exception e){
+                out.write(new byte[]{5, 4, 0, 1, 0,0,0,0, 0,0}); out.flush(); client.close(); return;
+            }
+        }
+        // SSRF guard before the success reply (rep 2 = not allowed).
+        if (ssrfBlocked(host)) {
+            out.write(new byte[]{5, 2, 0, 1, 0,0,0,0, 0,0});
+            out.flush(); client.close(); return;
         }
         out.write(new byte[]{5, 0, 0, 1, 0,0,0,0, 0,0}); out.flush();
         // reuse transparent handling: peek TLS SNI / HTTP, else tunnel
@@ -872,6 +1122,32 @@ public final class Proxy {
                                    String host, int port, String appName, String appId,
                                    String destIp, byte[] consumed,
                                    String proxyProtocol, long connId) throws Exception {
+        // 屏蔽管理-域名 (VPN/TUN/SOCKS entry): cut before any tunnel/MITM.
+        // No HTTP response channel exists here, so disconnect and empty
+        // both end as an immediate close (empty = EOF with no bytes,
+        // which is what the client sees); 403 likewise cannot be sent
+        // on a raw TLS stream. The record note carries the mode so the
+        // configured behavior is at least visible/truthful, and the
+        // HTTP CONNECT entry above implements all three on the wire.
+        if (store.settings.blockDomainHit(host)) {
+            store.settings.blockHits++;
+            String bmode=store.settings.blockMode==null?"403"
+                :store.settings.blockMode.trim();
+            Record br = store.newRecord();
+            br.appName=appName; br.appId=appId; br.connectionId=connId; br.proxyProtocol=proxyProtocol;
+            br.method="CONNECT"; br.scheme="https"; br.host=host;
+            br.url="https://"+host+(port==443?"":":"+port);
+            br.protocol="TLS"; br.state="失败";
+            br.statusCode=bmode.equals("empty")?200:403;
+            br.statusText=bmode.equals("empty")?"OK":"Forbidden";
+            br.note="屏蔽管理-域名 "+host
+                +(bmode.equals("disconnect")?"（断开连接）"
+                  :bmode.equals("empty")?"（空响应）":"");
+            br.reqStart=System.currentTimeMillis(); br.respEnd=br.reqStart;
+            if (store.shouldRecord(host)) store.add(br);
+            closeQuiet(client);
+            return;
+        }
         // 暂停记录 / 永不记录名单: tunnel raw, generate NO record at all
         // (unlike 永不解密 below, which still records a 直通 entry). The
         // client negotiates TLS directly with the origin; an already-open
@@ -886,7 +1162,7 @@ public final class Proxy {
             return;
         }
         boolean decrypt = store.settings.shouldDecrypt(host)
-                && !store.sessionBypass.contains(host.toLowerCase(Locale.ROOT));
+                && !store.isSessionBypass(host);
         if (!decrypt) {
             Record r = store.newRecord();
             r.appName = appName; r.appId = appId;
@@ -928,7 +1204,7 @@ public final class Proxy {
             // may succeed, and bypassing would silently stop decryption.
             boolean certRejection = isCertRejection(e);
             if (certRejection)
-                store.sessionBypass.add(host.toLowerCase(Locale.ROOT));
+                store.addSessionBypass(host); // Store canonicalizes (case/dot/brackets)
             store.log("MITM 握手失败" + (certRejection ? "直通 " : "（未绕行）") + host + " : " + e.getMessage());
             Record r = store.newRecord();
             r.appName = appName; r.appId = appId;
@@ -969,59 +1245,33 @@ public final class Proxy {
             final Map<String,String> fTls = tlsInfo;
             final boolean fNonlocal = Boolean.TRUE.equals(nonlocalClient.get());
             new Http2(tls.getInputStream(), tls.getOutputStream(),
-                (streamId, method, path, headers, body) -> {
-                    // pipe through serveHttp via loopback pair to reuse record/rules pipeline
-                    ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
-                    Socket mine = track(new Socket());
-                    mine.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()), 3000);
-                    Socket theirs = track(ss.accept()); ss.close();
-                    mine.setSoTimeout(60000);
-                    setTimeout(theirs, SO_TIMEOUT_MS);
-                    Thread t = new Thread(() -> {
-                        // SSRF guard must follow the LAN client into aux thread
-                        nonlocalClient.set(fNonlocal);
-                        try {
-                            Map<String,String> info = new HashMap<>(fTls);
-                            info.put("alpn", "h2");
-                            info.put("streamId", String.valueOf(streamId));
-                            serveHttp(theirs, new BufferedInputStream(theirs.getInputStream()),
-                                theirs.getOutputStream(), "https", fHost, fPort, null, info, fApp, fAppId, fDest,
-                                proxyProtocol, connId);
-                        } catch (Exception ignored) {}
-                    });
-                    runAux(t, () -> { closeQuiet(mine); closeQuiet(theirs); });
-                    List<String[]> hs = new ArrayList<>(headers);
-                    hs.removeIf(h -> h[0].equalsIgnoreCase("expect")); // body already complete
-                    // :authority must match CONNECT/SNI host (connection
-                    // coalescing to another vhost would leak credentials).
-                    String authHost=null;boolean seenHost=false;
-                    java.util.Iterator<String[]> hit=hs.iterator();
-                    while(hit.hasNext()){String[] h=hit.next();
-                        if(h[0].equalsIgnoreCase("host")){
-                            if(seenHost){hit.remove();continue;}
-                            seenHost=true;authHost=h[1];
-                        }}
-                    if(authHost!=null){
-                        String ah=authHost.trim();
-                        int hc=ah.lastIndexOf(':');
-                        if(hc>0&&ah.indexOf(':')==hc)ah=ah.substring(0,hc);
-                        if(ah.startsWith("[")&&ah.endsWith("]"))ah=ah.substring(1,ah.length()-1);
-                        if(!ah.equalsIgnoreCase(fHost)){
-                            Http.Message bad=new Http.Message();
-                            bad.startLine="HTTP/1.1 421 Misdirected Request";
-                            bad.headers=new ArrayList<>();
-                            bad.body=("authority "+ah+" does not match "+fHost).getBytes(StandardCharsets.UTF_8);
-                            return bad;
-                        }
+                new Http2.StreamHandler() {
+                    public Http.Message handle(int streamId, String method, String path,
+                            List<String[]> headers, byte[] body) throws Exception {
+                        return h2Loopback(streamId, method, path, headers, body,
+                                Collections.<String[]>emptyList(),
+                                fHost, fPort, fApp, fAppId, fDest, fTls, fNonlocal,
+                                proxyProtocol, connId, null);
                     }
-                    if (!seenHost) hs.add(0, new String[]{"Host", fHost});
-                    hs.add(new String[]{"Connection", "close"});
-                    mine.getOutputStream().write(Http.build(method + " " + path + " HTTP/1.1", hs, body, null));
-                    mine.getOutputStream().flush();
-                    Http.Message resp = Http.read(new BufferedInputStream(mine.getInputStream()), true, method);
-                    closeQuiet(mine);
-                    return resp;
-                }).serve();
+                    public Http.Message handle(int streamId, String method, String path,
+                            List<String[]> headers, byte[] body,
+                            List<String[]> trailers) throws Exception {
+                        return h2Loopback(streamId, method, path, headers, body,
+                                trailers,
+                                fHost, fPort, fApp, fAppId, fDest, fTls, fNonlocal,
+                                proxyProtocol, connId, null);
+                    }
+                    public boolean handleStreaming(int streamId, String method, String path,
+                            List<String[]> headers, byte[] body,
+                            List<String[]> trailers,
+                            Http2.ResponseSink sink) throws Exception {
+                        h2Loopback(streamId, method, path, headers, body,
+                                trailers,
+                                fHost, fPort, fApp, fAppId, fDest, fTls, fNonlocal,
+                                proxyProtocol, connId, sink);
+                        return true;
+                    }
+                }, "https").serve();
             closeQuiet(tls);
             closeQuiet(client);
             return;
@@ -1050,6 +1300,279 @@ public final class Proxy {
         serveHttp(tls, peek, tls.getOutputStream(),
                 "https", host, port, null, tlsInfo, appName, appId, destIp, proxyProtocol, connId);
         closeQuiet(client); // unblock TLS relay thread reading the real client
+    }
+
+
+    /** h2 MITM stream -> loopback serveHttp pipeline. sink==null:
+     *  buffered Message return (legacy). sink!=null (vc831 batch5):
+     *  head/body chunks/trailers forwarded live to the h2 client so
+     *  server-streaming gRPC and no-Accept SSE are not held to
+     *  END_STREAM; returns null. */
+    private Http.Message h2Loopback(int streamId, String method, String path,
+            List<String[]> headers, byte[] body, List<String[]> trailers,
+            String fHost, int fPort,
+            String fApp, String fAppId, String fDest, Map<String,String> fTls,
+            boolean fNonlocal, String proxyProtocol, long connId,
+            Http2.ResponseSink sink) throws Exception {
+        ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        Socket mine = track(new Socket());
+        mine.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()), 3000);
+        Socket theirs = track(ss.accept()); ss.close();
+        mine.setSoTimeout(sink != null ? LONG_SO_TIMEOUT_MS : 60000);
+        setTimeout(theirs, sink != null ? LONG_SO_TIMEOUT_MS : SO_TIMEOUT_MS);
+        Thread t = new Thread(() -> {
+            nonlocalClient.set(fNonlocal);
+            try {
+                Map<String,String> info = new HashMap<>(fTls);
+                info.put("alpn", "h2");
+                info.put("streamId", String.valueOf(streamId));
+                serveHttp(theirs, new BufferedInputStream(theirs.getInputStream()),
+                    theirs.getOutputStream(), "https", fHost, fPort, null, info, fApp, fAppId, fDest,
+                    proxyProtocol, connId);
+            } catch (Exception ignored) {}
+        });
+        runAux(t, () -> { closeQuiet(mine); closeQuiet(theirs); });
+        List<String[]> hs = new ArrayList<>(headers);
+        hs.removeIf(h -> h[0].equalsIgnoreCase("expect"));
+        String authHost=null;boolean seenHost=false;
+        java.util.Iterator<String[]> hit=hs.iterator();
+        while(hit.hasNext()){String[] h=hit.next();
+            if(h[0].equalsIgnoreCase("host")){
+                if(seenHost){hit.remove();continue;}
+                seenHost=true;authHost=h[1];
+            }}
+        if(authHost!=null){
+            String ah=authHost.trim();
+            String aHost=ah; int aPort=-1; boolean aBad=false;
+            if(ah.startsWith("[")){
+                int close=ah.indexOf(']');
+                if(close<0)aBad=true;
+                else{
+                    aHost=ah.substring(1,close);
+                    String rest=ah.substring(close+1);
+                    if(!rest.isEmpty()){
+                        if(!rest.startsWith(":"))aBad=true;
+                        else try{aPort=Integer.parseInt(rest.substring(1));}
+                            catch(Exception e){aBad=true;}
+                    }
+                }
+            }else if(ah.indexOf(':')==ah.lastIndexOf(':')&&ah.lastIndexOf(':')>0){
+                int hc=ah.lastIndexOf(':');
+                aHost=ah.substring(0,hc);
+                try{aPort=Integer.parseInt(ah.substring(hc+1));}
+                catch(Exception e){aBad=true;}
+            }
+            // Authority port must match the CONNECT/TUN port actually
+            // dialed; host-only comparison let example.com:8443 ride a
+            // :443 connection to the wrong vhost (batchF H7).
+            if(aBad||!aHost.equalsIgnoreCase(fHost)
+                    ||(aPort!=-1&&(aPort<1||aPort>65535||aPort!=fPort))){
+                byte[] bb=("authority "+ah+" does not match "+fHost)
+                        .getBytes(StandardCharsets.UTF_8);
+                closeQuiet(mine);
+                if (sink != null) {
+                    sink.head(421, Collections.singletonList(
+                            new String[]{"content-type","text/plain"}), false);
+                    sink.data(bb, 0, bb.length);
+                    sink.trailers(null);
+                    return null;
+                }
+                Http.Message bad=new Http.Message();
+                bad.startLine="HTTP/1.1 421 Misdirected Request";
+                bad.headers=new ArrayList<>();
+                bad.body=bb;
+                return bad;
+            }
+        }
+        if (!seenHost) hs.add(0, new String[]{"Host", fHost});
+        hs.add(new String[]{"Connection", "close"});
+        // Request trailers ride as chunked trailers, apart from the
+        // headers, so serveHttp records/forwards them as trailers.
+        mine.getOutputStream().write(trailers != null && !trailers.isEmpty()
+                ? Http.buildWithTrailers(method + " " + path + " HTTP/1.1",
+                        hs, body, null, trailers)
+                : Http.build(method + " " + path + " HTTP/1.1", hs, body, null));
+        mine.getOutputStream().flush();
+        BufferedInputStream min = new BufferedInputStream(mine.getInputStream());
+        if (sink == null) {
+            Http.Message resp = Http.read(min, true, method);
+            closeQuiet(mine);
+            return resp;
+        }
+        try {
+            Http.Message head = Http.readHead(min);
+            if (head == null) {
+                sink.head(502, Collections.singletonList(
+                        new String[]{"content-type","text/plain"}), true);
+                return null;
+            }
+            int status = Http.statusCode(head.startLine);
+            if (Http.noBody(head, true, method)) {
+                sink.head(status, head.headers, true);
+                return null;
+            }
+            sink.head(status, head.headers, false);
+            Http.PumpResult pr = Http.pumpBody(head, min, true, method,
+                    (b, off, len) -> {
+                        try { sink.data(b, off, len); }
+                        catch (Exception e) { throw new IOException(e); }
+                    });
+            sink.trailers(pr.trailers);
+            return null;
+        } finally {
+            closeQuiet(mine);
+        }
+    }
+
+    /** Expand Map Remote $1..$n / ${name} / $$ in one pass (captured
+     *  text is inserted verbatim, never rescanned). $10 means group 10
+     *  when it exists, else group 1 + "0". Unknown names/groups throw
+     *  instead of leaving the placeholder in the target (batchF H4). */
+    static String expandMapRemoteTarget(String target,
+            java.util.regex.Matcher m) throws IOException {
+        StringBuilder tb = new StringBuilder();
+        for (int i = 0; i < target.length(); i++) {
+            char c = target.charAt(i);
+            if (c != '$' || i + 1 >= target.length()) { tb.append(c); continue; }
+            char n = target.charAt(i + 1);
+            if (n == '$') { tb.append('$'); i++; continue; }
+            if (n == '{') {
+                int close = target.indexOf('}', i + 2);
+                if (close < 0)
+                    throw new IOException("Map Remote 占位符 ${...} 缺少 }");
+                String name = target.substring(i + 2, close);
+                String v;
+                try { v = m.group(name); }
+                catch (Exception e) {
+                    throw new IOException("Map Remote 占位符 ${" + name
+                            + "} 没有同名捕获组");
+                }
+                tb.append(v == null ? "" : v);
+                i = close;
+                continue;
+            }
+            if (Character.isDigit(n)) {
+                int j = i + 1;
+                while (j < target.length()
+                        && Character.isDigit(target.charAt(j))) j++;
+                int used = -1; String v = null;
+                for (int k = j; k > i + 1; k--) {
+                    long g;
+                    try { g = Long.parseLong(target.substring(i + 1, k)); }
+                    catch (Exception e) { continue; }
+                    if (g <= m.groupCount()) {
+                        used = k; v = m.group((int) g); break;
+                    }
+                }
+                if (used < 0)
+                    throw new IOException("Map Remote 占位符 $"
+                            + target.substring(i + 1, j) + " 超出捕获组数");
+                tb.append(v == null ? "" : v);
+                i = used - 1;
+                continue;
+            }
+            tb.append(c);
+        }
+        return tb.toString();
+    }
+    static boolean hasMapRemotePlaceholder(String target) {
+        for (int i = 0; i + 1 < target.length(); i++)
+            if (target.charAt(i) == '$'
+                    && (target.charAt(i + 1) == '{'
+                        || Character.isDigit(target.charAt(i + 1))))
+                return true;
+        return false;
+    }
+
+    /** Upload pump aborted because the origin already sent a final
+     *  response (413/401/redirect/...): stop sending the body and
+     *  deliver that response instead (batchF H5). */
+    static final class EarlyResponseException extends IOException {
+        EarlyResponseException() { super("origin early response"); }
+    }
+    /** Client-body stream that polls a stop flag on socket timeouts
+     *  (caller sets a short SoTimeout during the upload pump), so a
+     *  pump blocked waiting for more upload bytes can be aborted when
+     *  the origin's early response arrives on the reader thread. */
+    static final class PollingInputStream extends InputStream {
+        private final InputStream delegate;
+        private final java.util.function.BooleanSupplier stop;
+        PollingInputStream(InputStream delegate,
+                java.util.function.BooleanSupplier stop) {
+            this.delegate = delegate; this.stop = stop;
+        }
+        public int read() throws IOException {
+            while (true) {
+                if (stop.getAsBoolean()) throw new EarlyResponseException();
+                try { return delegate.read(); }
+                catch (SocketTimeoutException e) {
+                    if (stop.getAsBoolean())
+                        throw new EarlyResponseException();
+                }
+            }
+        }
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) return 0;
+            while (true) {
+                if (stop.getAsBoolean()) throw new EarlyResponseException();
+                try { return delegate.read(b, off, len); }
+                catch (SocketTimeoutException e) {
+                    if (stop.getAsBoolean())
+                        throw new EarlyResponseException();
+                }
+            }
+        }
+        public int available() throws IOException { return delegate.available(); }
+        public void close() throws IOException { delegate.close(); }
+    }
+    /** Concurrent origin response-head reader during a streaming
+     *  upload. A final response with status >= 300 (or EOF/error)
+     *  before the upload finishes means: stop pumping, forward this
+     *  head. A 2xx head keeps pumping (full-duplex streaming). */
+    static final class EarlyHeadReader {
+        volatile Http.Message head;
+        volatile Exception error;
+        volatile boolean done;
+        private Thread thread;
+        private String method;
+        void start(BufferedInputStream oIn, String method) {
+            this.method = method;
+            thread = new Thread(() -> {
+                // Patient: origin silence during a long upload is
+                // normal and must not abort the pump (socket timeout /
+                // head deadline would otherwise fire mid-upload).
+                try { head = Http.readHeadPatient(oIn); }
+                catch (Exception e) { error = e; }
+                done = true;
+            }, "yc-early-head");
+            thread.setDaemon(true);
+            thread.start();
+        }
+        boolean shouldStopUpload() {
+            if (!done) return false;
+            if (error != null || head == null) return true;
+            return Http.statusCode(head.startLine) >= 300
+                    || Http.noBody(head, true, method)
+                    || (Http.contentLength(head) == 0
+                        && !Http.isChunked(head));
+        }
+        void joinQuiet() {
+            if (thread == null) return;
+            try { thread.join(); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        /** Bounded post-upload wait for the head; false = still
+         *  waiting (caller closes the origin socket to unblock). */
+        boolean joinQuiet(long ms) {
+            if (thread == null) return true;
+            try { thread.join(ms); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return done;
+        }
     }
 
     // ---------- HTTP serving (plain or decrypted TLS) ----------
@@ -1248,6 +1771,16 @@ public final class Proxy {
             // ---- rewrite rules / breakpoints (request stage) ----
             String fullUrl = r.url;
             Rules.Rule blockRule = store.rules.firstOfType(fullUrl, method, reqHost, "request", "block");
+            if (blockRule == null) {
+                String brsn = store.settings.blockReason(fullUrl, reqHost,
+                        req.header("Accept"), req.header("Sec-Fetch-Dest"));
+                if (brsn != null) {
+                    Rules.Rule b = new Rules.Rule();
+                    b.type = "block"; b.name = "屏蔽管理-" + brsn;
+                    b.arg1 = store.settings.blockMode == null ? "403" : store.settings.blockMode;
+                    blockRule = b; store.settings.blockHits++;
+                }
+            }
             Rules.Rule mapRule = store.rules.firstOfType(fullUrl, method, reqHost, "request", "mapLocal");
             Rules.Rule redirRule = store.rules.firstOfType(fullUrl, method, reqHost, "request", "redirect");
             // Streaming upload decision: buffer only when a rule actually
@@ -1275,6 +1808,8 @@ public final class Proxy {
               r.reqBodyTruncated = dec != null && dec.length > 2 * 1024 * 1024;
               r.reqBody = cap(dec); }
                     r.reqRawSize = req.rawSize;
+                    if (req.trailers != null)
+                        r.reqTrailers = new ArrayList<>(req.trailers);
                     pendingBody = false;
                 } else if (hasBody) {
                     streamUpload = true;
@@ -1282,7 +1817,9 @@ public final class Proxy {
                     pendingBody = false;
                 }
             }
-            // delay simulation (request stage): sleep before touching origin
+            // delay simulation (request stage): sleep before touching origin.
+            // stage=both delays HERE only (once, one hit); response-stage
+            // loops skip both-rules, stage=response delays there instead.
             for (Rules.Rule rule : store.rules.matching(fullUrl, method, reqHost, "request")) {
                 if (rule.type.equals("delay") && rule.delayMs > 0) {
                     Rules.markHit(rule, r);
@@ -1382,7 +1919,7 @@ public final class Proxy {
                     String mode = blockRule.arg1 == null ? "" : blockRule.arg1.trim();
                     if (mode.equals("disconnect")) {
                         // cut the connection without any response bytes
-                        r.state = "失败"; r.note = "规则屏蔽（断开连接）";
+                        r.state = "失败"; r.note = blockRule.name.startsWith("屏蔽管理")?blockRule.name+"（断开连接）":"规则屏蔽（断开连接）";
                         r.respEnd = System.currentTimeMillis();
                         store.notifyChanged();
                         break;
@@ -1390,12 +1927,12 @@ public final class Proxy {
                         code = 200; statusLine = "HTTP/1.1 200 OK";
                         rh.add(new String[]{"Content-Type","text/plain; charset=utf-8"});
                         rb = new byte[0];
-                        r.note = "规则屏蔽（空响应）";
+                        r.note = blockRule.name.startsWith("屏蔽管理")?blockRule.name+"（空响应）":"规则屏蔽（空响应）";
                     } else {
                         code = 403; statusLine = "HTTP/1.1 403 Forbidden";
                         rh.add(new String[]{"Content-Type","text/plain; charset=utf-8"});
                         rb = "YuCapture: blocked by rule".getBytes(StandardCharsets.UTF_8);
-                        r.note = "规则屏蔽";
+                        r.note = blockRule.name.startsWith("屏蔽管理")?blockRule.name:"规则屏蔽";
                     }
                 } else if (redirRule != null) {
                     Rules.markHit(redirRule, r);
@@ -1417,8 +1954,9 @@ public final class Proxy {
                             String canon = mf.getCanonicalPath();
                             if (!canon.contains("/maplocal/"))
                                 throw new java.io.IOException("mapLocal path not allowed");
-                            if (mf.isFile() && mf.length() <= 10 * 1024 * 1024)
-                                rb = java.nio.file.Files.readAllBytes(mf.toPath());
+                            // Bounded during the read: length()-then-
+                            // readAllBytes raced a growing file into OOM.
+                            if (mf.isFile()) rb = readCappedFile(mf, 10 * 1024 * 1024);
                         } catch (Exception ignored) {}
                     }
                     if (rb == null) rb = mapRule.arg1.getBytes(StandardCharsets.UTF_8);
@@ -1459,55 +1997,95 @@ public final class Proxy {
             Rules.Rule mapRemoteRule = store.rules.firstOfType(fullUrl, method, reqHost, "request", "mapRemote");
             if (mapRemoteRule != null) {
                 String target = mapRemoteRule.arg1.trim();
-                if (mapRemoteRule.regex) {
-                    java.util.regex.Pattern pat = Rules.compiled(mapRemoteRule.match);
-                    if (pat != null) {
-                        java.util.regex.Matcher m = pat.matcher(fullUrl);
-                        if (m.find()) {
-                            // Single-pass $g expansion: captured text is
-                            // inserted verbatim, never rescanned.
-                            StringBuilder tb = new StringBuilder();
-                            for (int i = 0; i < target.length(); i++) {
-                                char c = target.charAt(i);
-                                if (c == '$' && i + 1 < target.length()
-                                        && Character.isDigit(target.charAt(i + 1))) {
-                                    int g = target.charAt(i + 1) - '0';
-                                    if (g >= 1 && g <= m.groupCount()) {
-                                        tb.append(m.group(g) == null ? "" : m.group(g));
-                                        i++;
-                                        continue;
-                                    }
-                                }
-                                tb.append(c);
-                            }
-                            target = tb.toString();
-                        }
-                    }
-                }
                 try {
-                    URI tu = URI.create(target);
-                    if (tu.getHost() != null) {
-                        Rules.markHit(mapRemoteRule, r);
-                        String orig = effScheme + "://" + authority(reqHost, reqPort,
-                                effScheme.equals("https") ? 443 : 80) + path;
-                        effScheme = tu.getScheme() == null ? effScheme : tu.getScheme();
-                        reqHost = tu.getHost();
-                        reqPort = tu.getPort() > 0 ? tu.getPort()
-                                : effScheme.equals("https") ? 443 : 80;
-                        path = (tu.getRawPath() == null || tu.getRawPath().isEmpty()
-                                ? "/" : tu.getRawPath())
-                                + (tu.getRawQuery() != null ? "?" + tu.getRawQuery() : "");
-                        effDestIp = null; // TUN dest no longer applies
-                        if (!"keep".equals(mapRemoteRule.arg2.trim()))
-                            sendHeaders = Rules.applyHeader(sendHeaders, "Host",
-                                    authority(reqHost, reqPort,
-                                            effScheme.equals("https") ? 443 : 80));
-                        r.note = (r.note.isEmpty() ? "" : r.note + " ")
-                                + "Map Remote " + orig + " -> " + target;
+                    if (mapRemoteRule.regex) {
+                        java.util.regex.Pattern pat = Rules.compiled(mapRemoteRule.match);
+                        java.util.regex.Matcher m = pat == null ? null
+                                : pat.matcher(fullUrl);
+                        if (m != null && m.find()) {
+                            target = expandMapRemoteTarget(target, m);
+                        } else if (hasMapRemotePlaceholder(target)) {
+                            throw new IOException(
+                                    "Map Remote 正则未命中，无法展开占位符");
+                        }
+                    } else if (hasMapRemotePlaceholder(target)) {
+                        throw new IOException(
+                                "Map Remote 占位符需开启正则匹配");
                     }
-                } catch (Exception e) {
+                    URI tu = URI.create(target);
+                    if (tu.getHost() == null)
+                        throw new IOException("Map Remote 目标缺少主机");
+                    String tScheme = tu.getScheme() == null ? effScheme
+                            : tu.getScheme().toLowerCase(Locale.ROOT);
+                    if (!tScheme.equals("http") && !tScheme.equals("https"))
+                        throw new IOException("Map Remote 目标 scheme 无效");
+                    if (tu.getRawFragment() != null)
+                        throw new IOException("Map Remote 目标不能含 #fragment");
+                    Rules.markHit(mapRemoteRule, r);
+                    String orig = effScheme + "://" + authority(reqHost, reqPort,
+                            effScheme.equals("https") ? 443 : 80) + path;
+                    effScheme = tScheme;
+                    reqHost = tu.getHost();
+                    reqPort = tu.getPort() > 0 ? tu.getPort()
+                            : effScheme.equals("https") ? 443 : 80;
+                    // Host-only / root target keeps the original
+                    // path+query (Charles/Reqable host mapping); a
+                    // target query replaces the original query. A
+                    // non-root target path replaces the path as before.
+                    String origPath = path, origQuery = null;
+                    int oq = path.indexOf('?');
+                    if (oq >= 0) {
+                        origPath = path.substring(0, oq);
+                        origQuery = path.substring(oq + 1);
+                    }
+                    if (origPath.isEmpty()) origPath = "/";
+                    String tPath = tu.getRawPath(), tQuery = tu.getRawQuery();
+                    if (tPath == null || tPath.isEmpty() || tPath.equals("/")) {
+                        String q = tQuery != null ? tQuery : origQuery;
+                        path = origPath + (q != null ? "?" + q : "");
+                    } else {
+                        path = tPath + (tQuery != null ? "?" + tQuery : "");
+                    }
+                    effDestIp = null; // TUN dest no longer applies
+                    if (!"keep".equals(mapRemoteRule.arg2.trim()))
+                        sendHeaders = Rules.applyHeader(sendHeaders, "Host",
+                                authority(reqHost, reqPort,
+                                        effScheme.equals("https") ? 443 : 80));
+                    // userinfo becomes Basic auth instead of being
+                    // silently dropped; the note shows the mapped URL
+                    // without credentials.
+                    if (tu.getUserInfo() != null && !tu.getUserInfo().isEmpty())
+                        sendHeaders = Rules.applyHeader(sendHeaders,
+                                "Authorization", "Basic " + Base64.getEncoder()
+                                    .encodeToString(tu.getUserInfo()
+                                        .getBytes(StandardCharsets.UTF_8)));
                     r.note = (r.note.isEmpty() ? "" : r.note + " ")
-                            + "Map Remote 目标无效，已按原地址转发";
+                            + "Map Remote " + orig + " -> " + effScheme + "://"
+                            + authority(reqHost, reqPort,
+                                    effScheme.equals("https") ? 443 : 80) + path;
+                } catch (Exception e) {
+                    // Never silently forward to the original address:
+                    // the user configured a remap, a broken target is
+                    // a visible 502 (batchF H4).
+                    r.state = "失败"; r.statusCode = 502; r.statusText = "Bad Gateway";
+                    r.note = (r.note.isEmpty() ? "" : r.note + " ")
+                            + "Map Remote 目标无效，已拒绝转发: "
+                            + nz(e.getMessage()).replace(target, "<target>")
+                                    .replace(mapRemoteRule.arg1.trim(), "<target>");
+                    r.respEnd = System.currentTimeMillis();
+                    store.notifyChanged();
+                    try {
+                        byte[] body = ("YuCapture: " + r.note)
+                                .getBytes(StandardCharsets.UTF_8);
+                        out.write(Http.build("HTTP/1.1 502 Bad Gateway",
+                                Arrays.asList(
+                                    new String[]{"Content-Type",
+                                        "text/plain; charset=utf-8"},
+                                    new String[]{"Connection", "close"}),
+                                body, null));
+                        out.flush();
+                    } catch (Exception ignored) {}
+                    break;
                 }
             }
             // ---- weak-network throttle （弱网模拟） ----
@@ -1547,6 +2125,10 @@ public final class Proxy {
             final int fDownKbps = downKbps, fUpKbps = upKbps;
             boolean clientClose = clientWantsClose(req);
             Socket origin = null;
+            // vc831 batch5 h2 streaming state (visible to catch below)
+            final boolean[] h2StreamHeadSent = {false};
+            final ByteArrayOutputStream h2Capture = new ByteArrayOutputStream();
+            boolean h2StreamedDone = false;
             try {
                 origin = openOrigin(reqHost, reqPort, effScheme, host, effDestIp, r, "websocket".equalsIgnoreCase(nz(req.header("Upgrade")))
                         || nz(req.header("Accept")).toLowerCase(Locale.ROOT).contains("text/event-stream"));
@@ -1567,18 +2149,39 @@ public final class Proxy {
                 fwdHeaders.removeIf(h -> h[0].equalsIgnoreCase("Connection"));
                 if (wsReq) drop.remove("connection");
                 fwdHeaders.add(new String[]{"Connection", wsReq ? "Upgrade" : "close"});
-                fwdHeaders.add(new String[]{"Accept-Encoding", "gzip, deflate"});
-                // remove original Accept-Encoding duplicates (keep ours last is wrong; rebuild)
+                // Narrow Accept-Encoding to what we can decode, but never
+                // widen it past what the client accepted: a client that
+                // sent "identity" (or br-only / gzip;q=0) used to receive
+                // a gzip body it explicitly refused (vc828 batch2).
+                String clientAe = null;
+                for (String[] h : fwdHeaders)
+                    if (h[0].equalsIgnoreCase("Accept-Encoding"))
+                        clientAe = clientAe == null ? h[1] : clientAe + "," + h[1];
                 List<String[]> clean = new ArrayList<>();
                 for (String[] h : fwdHeaders)
                     if (!h[0].equalsIgnoreCase("Accept-Encoding")) clean.add(h);
-                clean.add(new String[]{"Accept-Encoding", "gzip, deflate"});
+                clean.add(new String[]{"Accept-Encoding",
+                        upstreamAcceptEncoding(clientAe)});
                 // ---- upstream HTTP/2 (ALPN negotiated h2) ----
                 String upstreamAlpn = "";
                 if (origin instanceof SSLSocket)
                     try { upstreamAlpn = nz(((SSLSocket) origin).getApplicationProtocol()); }
                     catch (Throwable ignored) {}
                 Http.Message prebuiltResp = null;
+                // vc829: SSE over upstream h2 hung forever -- exchange()
+                // buffers until END_STREAM, which an event stream never
+                // sends, so the client got no headers at all and the
+                // record stuck at waiting. Reopen forcing HTTP/1.1 so
+                // the wantSse streamForward path below handles it.
+                if (upstreamAlpn.equals("h2")
+                        && nz(req.header("Accept")).toLowerCase(Locale.ROOT)
+                                .contains("text/event-stream")) {
+                    closeQuiet(origin);
+                    origin = openOrigin(reqHost, reqPort, effScheme, host, effDestIp, r, true);
+                    oOut = origin.getOutputStream();
+                    upstreamAlpn = "http/1.1";
+                    r.protocol = "HTTP/1.1";
+                }
                 if (upstreamAlpn.equals("h2")) {
                     if (wsReq) throw new IOException("WebSocket over upstream h2 not supported");
                     // Http2Client manages its own 120s idle; the 60s socket
@@ -1595,27 +2198,131 @@ public final class Proxy {
                         final ByteArrayOutputStream capB = new ByteArrayOutputStream();
                         final Pacer upPacer = fUpKbps > 0 ? new Pacer(fUpKbps) : null;
                         bodySource = sink -> {
-                            Http.PumpResult pr = Http.pumpBody(fReq, bin, false, null,
-                                    (b, off, len) -> {
-                                        sink.write(b, off, len);
-                                        if (upPacer != null) upPacer.await(len);
-                                        int room = 2 * 1024 * 1024 - capB.size();
-                                        if (room > 0) capB.write(b, off, Math.min(room, len));
-                                    });
-                            r.reqBody = capB.toByteArray();
-                            r.reqRawSize = fReq.rawHead.length + pr.rawBytes;
-                            return pr.trailers;
+                            try {
+                                Http.PumpResult pr = Http.pumpBody(fReq,
+                                        new PollingInputStream(bin,
+                                                h2c::shouldStopUpload),
+                                        false, null,
+                                        (b, off, len) -> {
+                                            sink.write(b, off, len);
+                                            if (upPacer != null) upPacer.await(len);
+                                            int room = 2 * 1024 * 1024 - capB.size();
+                                            if (room > 0) capB.write(b, off, Math.min(room, len));
+                                        });
+                                r.reqBody = capB.toByteArray();
+                                r.reqTrailers = new ArrayList<>(pr.trailers);
+                                r.reqRawSize = fReq.rawHead.length + pr.rawBytes;
+                                return pr.trailers;
+                            } catch (EarlyResponseException early) {
+                                r.reqBody = capB.toByteArray();
+                                r.note = (r.note.isEmpty() ? "" : r.note + " ")
+                                        + "源站早期响应，已停止上传";
+                                return null;
+                            } catch (IOException pumpErr) {
+                                if (h2c.shouldStopUpload()) {
+                                    r.reqBody = capB.toByteArray();
+                                    return null;
+                                }
+                                throw pumpErr;
+                            }
                         };
                     } else if (fSendBody.length > 0) {
                         bodySource = sink -> { sink.write(fSendBody, 0, fSendBody.length); return null; };
                     }
                     r.respStart = System.currentTimeMillis();
+                    // vc831 batch5: stream upstream h2 responses live
+                    // unless a response-stage rule/breakpoint needs the
+                    // whole body (respBody/script/crypto/...). Fixes
+                    // server-streaming gRPC + SSE without Accept:
+                    // text/event-stream hanging to END_STREAM, and
+                    // >32MB h2 downloads truncating. Head-only rules
+                    // (delay/respHeader/status/throttle) still apply.
+                    boolean h2Buffered = req.startLine.endsWith("HTTP/1.0")
+                            || store.rules.needsBreakpoint(fullUrl, method, reqHost, false);
+                    if (!h2Buffered) for (Rules.Rule rule
+                            : store.rules.matching(fullUrl, method, reqHost, "response"))
+                        if (!rule.type.equals("throttle") && !rule.type.equals("delay")
+                                && !rule.type.equals("respHeader") && !rule.type.equals("status"))
+                            h2Buffered = true;
+                    final Pacer h2Pacer = fDownKbps > 0 ? new Pacer(fDownKbps) : null;
+                    final long[] h2LastNotify = {0};
+                    final String[] h2ContentEncoding = {""};
+                    final String fFullUrl = fullUrl, fMethod = method, fReqHost = reqHost;
+                    Http2Client.Listener h2Listener = h2Buffered ? null
+                            : new Http2Client.Listener() {
+                        public void onHead(int status, List<String[]> headers)
+                                throws IOException {
+                            String line = "HTTP/1.1 " + status + " " + statusTextOf(status);
+                            List<String[]> hdrs = headers;
+                            int code = status;
+                            for (Rules.Rule rule : store.rules.matching(
+                                    fFullUrl, fMethod, fReqHost, "response")) {
+                                if (rule.type.equals("delay") && rule.delayMs > 0 && !"both".equals(rule.stage)) {
+                                    Rules.markHit(rule, r);
+                                    sleepDelay(rule.delayMs);
+                                } else if (rule.type.equals("respHeader")) {
+                                    hdrs = Rules.applyHeaderRule(hdrs, rule);
+                                    Rules.markHit(rule, r);
+                                } else if (rule.type.equals("status")) {
+                                    Rules.markHit(rule, r);
+                                    code = parseInt(rule.arg1, code);
+                                    r.statusText = rule.arg2.isEmpty()
+                                            ? statusTextOf(code) : rule.arg2;
+                                    line = "HTTP/1.1 " + code + " " + r.statusText;
+                                }
+                            }
+                            r.statusCode = code;
+                            if (r.statusText == null || r.statusText.isEmpty())
+                                r.statusText = statusTextOf(code);
+                            r.respHeaders = hdrs;
+                            for (String[] h : hdrs) {
+                                if (h[0].equalsIgnoreCase("Content-Encoding"))
+                                    h2ContentEncoding[0] = h[1];
+                                if (h[0].equalsIgnoreCase("Content-Type")
+                                        && h[1].toLowerCase(Locale.ROOT)
+                                                .contains("text/event-stream"))
+                                    r.protocol = "SSE";
+                            }
+                            byte[] headBytes = Http.buildStreamHead(line, hdrs,
+                                    new HashSet<>(Arrays.asList(
+                                            "connection", "keep-alive")));
+                            r.respHeadSize = headBytes.length;
+                            // HEAD/204/304: no chunked body allowed;
+                            // defer to the buffered prebuiltResp path.
+                            if ("HEAD".equalsIgnoreCase(fMethod)
+                                    || code == 204 || code == 304) return;
+                            setTimeout(client, LONG_SO_TIMEOUT_MS);
+                            out.write(headBytes); out.flush();
+                            h2StreamHeadSent[0] = true;
+                            store.notifyChanged();
+                        }
+                        public void onData(byte[] b, int off, int len)
+                                throws IOException {
+                            if (!h2StreamHeadSent[0]) return; // deferred no-body
+                            if (h2Pacer != null) h2Pacer.await(len);
+                            Http.writeChunk(out, b, off, len);
+                            out.flush();
+                            int room = 2 * 1024 * 1024 - h2Capture.size();
+                            if (room > 0) h2Capture.write(b, off, Math.min(room, len));
+                            long now = System.currentTimeMillis();
+                            if (now - h2LastNotify[0] >= 500) {
+                                h2LastNotify[0] = now;
+                                r.respBody = cap(h2Capture.toByteArray());
+                                store.notifyChanged();
+                            }
+                        }
+                    };
                     Http2Client.Response h2resp;
+                    int origClientTimeoutH2 = 0;
+                    try { origClientTimeoutH2 = client.getSoTimeout(); }
+                    catch (Exception ignored) {}
+                    if (streamUpload) setTimeout(client, 200);
                     try {
                         h2resp = h2c.exchange(method, effScheme,
                                 authority(reqHost, reqPort, effScheme.equals("https") ? 443 : 80),
-                                path, clean, bodySource);
+                                path, clean, bodySource, h2Listener);
                     } catch (Exception h2e) {
+                        if (h2StreamHeadSent[0]) throw h2e; // partial stream sent
                         // Fall back to HTTP/1.1 on a fresh connection when
                         // the request is safely replayable: idempotent
                         // method and fully buffered body (not streaming).
@@ -1630,9 +2337,29 @@ public final class Proxy {
                         r.note = (r.note.isEmpty() ? "" : r.note + " ")
                                 + "上游h2失败已回退HTTP/1.1";
                         h2resp = null;
+                    } finally {
+                        if (streamUpload)
+                            setTimeout(client, origClientTimeoutH2);
                     }
                     if (h2resp == null) {
                         // fall through to the HTTP/1.1 send path below
+                    } else if (h2StreamHeadSent[0]) {
+                        pendingBody = false;
+                        Http.writeLastChunk(out, h2resp.trailers);
+                        r.respTrailers = h2resp.trailers;
+                        r.respBodyTotal = h2resp.bodyTotal;
+                        r.respBodyTruncated = h2resp.bodyTotal > h2Capture.size();
+                        r.respBody = r.respBodyTruncated ? h2Capture.toByteArray()
+                                : cap(Http.decodeContent(h2Capture.toByteArray(),
+                                        h2ContentEncoding[0]));
+                        if (r.respBodyTruncated)
+                            r.note = (r.note.isEmpty() ? "" : r.note + " ")
+                                    + "大Body流式转发，记录仅保留前2MB（共"
+                                    + h2resp.bodyTotal + "字节）";
+                        r.respRawSize = r.respHeadSize + h2resp.bodyTotal;
+                        r.respEnd = System.currentTimeMillis();
+                        r.state = "完成";
+                        h2StreamedDone = true;
                     } else {
                     pendingBody = false;
                     prebuiltResp = new Http.Message();
@@ -1649,27 +2376,86 @@ public final class Proxy {
                                 + "上游h2响应超过32MB，记录与转发截断（共" + h2resp.bodyTotal + "字节）";
                     }
                 }
+                if (h2StreamedDone) {
+                    closeQuiet(origin);
+                    store.notifyChanged();
+                    if (clientClose) break;
+                    req = null; continue;
+                }
+                BufferedInputStream oIn = null;
+                Http.Message earlyHead = null;
                 if (prebuiltResp == null && streamUpload) {
                     // Chunked head + pumped body; record keeps 2MB cap.
+                    // The origin response head is read concurrently: an
+                    // early final response (413/401/...) stops the pump
+                    // and is forwarded, instead of waiting for the whole
+                    // upload while the client waits for the response.
                     send100Continue(req, out);
                     oOut.write(Http.buildStreamHead(method + " " + path + " HTTP/1.1", clean, drop));
                     oOut.flush();
+                    oIn = new BufferedInputStream(origin.getInputStream());
+                    boolean longLived = wsReq || nz(req.header("Accept"))
+                            .toLowerCase(Locale.ROOT)
+                            .contains("text/event-stream");
+                    if (longLived) setTimeout(origin, LONG_SO_TIMEOUT_MS);
+                    EarlyHeadReader reader = new EarlyHeadReader();
+                    reader.start(oIn, method);
                     final ByteArrayOutputStream capB = new ByteArrayOutputStream();
                     final Pacer upPacer = fUpKbps > 0 ? new Pacer(fUpKbps) : null;
                     final OutputStream fOOut = oOut;
-                    Http.PumpResult pr = Http.pumpBody(req, bin, false, null, (b, off, len) -> {
-                        Http.writeChunk(fOOut, b, off, len);
-                        fOOut.flush();
-                        if (upPacer != null) upPacer.await(len);
-                        int room = 2 * 1024 * 1024 - capB.size();
-                        if (room > 0) capB.write(b, off, Math.min(room, len));
-                    });
-                    Http.writeLastChunk(oOut, pr.trailers);
+                    final long[] pumpedBytes = {0};
+                    int origClientTimeout = 0;
+                    try { origClientTimeout = client.getSoTimeout(); }
+                    catch (Exception ignored) {}
+                    setTimeout(client, 200);
+                    boolean earlyStopped = false;
+                    try {
+                        Http.PumpResult pr = Http.pumpBody(req,
+                                new PollingInputStream(bin,
+                                        reader::shouldStopUpload),
+                                false, null, (b, off, len) -> {
+                            Http.writeChunk(fOOut, b, off, len);
+                            fOOut.flush();
+                            if (upPacer != null) upPacer.await(len);
+                            pumpedBytes[0] += len;
+                            int room = 2 * 1024 * 1024 - capB.size();
+                            if (room > 0) capB.write(b, off, Math.min(room, len));
+                        });
+                        Http.writeLastChunk(oOut, pr.trailers);
+                        r.reqTrailers = new ArrayList<>(pr.trailers);
+                        r.reqRawSize = req.rawHead.length + pr.rawBytes;
+                        if (pr.bodyBytes > capB.size())
+                            r.note = (r.note.isEmpty() ? "" : r.note + " ")
+                                    + "大请求体流式上传，记录仅保留前2MB（共" + pr.bodyBytes + "字节）";
+                    } catch (EarlyResponseException early) {
+                        earlyStopped = true;
+                    } catch (Exception pumpErr) {
+                        if (reader.head != null
+                                && Http.statusCode(reader.head.startLine) >= 300) {
+                            earlyStopped = true; // origin closed after early reply
+                        } else {
+                            closeQuiet(origin); // unblock head reader
+                            reader.joinQuiet();
+                            throw pumpErr;
+                        }
+                    } finally {
+                        setTimeout(client, longLived
+                                ? LONG_SO_TIMEOUT_MS : origClientTimeout);
+                    }
+                    if (!reader.joinQuiet(35000)) {
+                        closeQuiet(origin); // head wait bound, as readHead had
+                        reader.joinQuiet();
+                    }
+                    earlyHead = reader.head;
                     r.reqBody = capB.toByteArray();
-                    r.reqRawSize = req.rawHead.length + pr.rawBytes;
-                    if (pr.bodyBytes > capB.size())
+                    r.reqBodyTotal = Math.max(r.reqBodyTotal, pumpedBytes[0]);
+                    if (earlyStopped) {
+                        // Unread upload bytes remain on the client
+                        // connection: it cannot carry another request.
+                        clientClose = true;
                         r.note = (r.note.isEmpty() ? "" : r.note + " ")
-                                + "大请求体流式上传，记录仅保留前2MB（共" + pr.bodyBytes + "字节）";
+                                + "源站早期响应，已停止上传";
+                    }
                     pendingBody = false;
                 } else if (prebuiltResp == null) {
                     byte[] reqBytes = Http.build(method + " " + path + " HTTP/1.1", clean, sendBody, drop);
@@ -1678,13 +2464,15 @@ public final class Proxy {
                     oOut.flush();
                 }
                 r.respStart = System.currentTimeMillis();
-                BufferedInputStream oIn = new BufferedInputStream(origin.getInputStream());
+                if (oIn == null)
+                    oIn = new BufferedInputStream(origin.getInputStream());
                 boolean wantWs = "websocket".equalsIgnoreCase(nz(req.header("Upgrade")));
                 boolean wantSse = nz(req.header("Accept")).toLowerCase(Locale.ROOT).contains("text/event-stream");
                 if (prebuiltResp == null && (wantWs || wantSse)) {
                     setTimeout(client, LONG_SO_TIMEOUT_MS); // long-lived: ping/heartbeat cadence
                     setTimeout(origin, LONG_SO_TIMEOUT_MS);
-                    Http.Message head = Http.readHead(oIn); // skips interim 1xx, keeps 101
+                    Http.Message head = earlyHead != null ? earlyHead
+                            : Http.readHead(oIn); // skips interim 1xx, keeps 101
                     if (head == null) throw new EOFException("empty response");
                     r.statusCode = Http.statusCode(head.startLine);
                     String[] hsp = head.startLine.split(" ", 3);
@@ -1723,7 +2511,8 @@ public final class Proxy {
                         respRules = true; // status too: 204/304/1xx must not stream chunked body
                 if (req.startLine.endsWith("HTTP/1.0")) respRules = true; // 1.0 cannot read chunked
                 Http.Message respHead = (respRules || prebuiltResp != null)
-                        ? null : Http.readHead(oIn);
+                        ? null : earlyHead != null ? earlyHead
+                        : Http.readHead(oIn);
                 if (respHead != null && !Http.noBody(respHead, true, method)) {
                     r.statusCode = Http.statusCode(respHead.startLine);
                     String[] ssp = respHead.startLine.split(" ", 3);
@@ -1732,7 +2521,7 @@ public final class Proxy {
                     String streamLine = respHead.startLine;
                     List<String[]> streamHeaders = respHead.headers;
                     for (Rules.Rule rule : store.rules.matching(fullUrl, method, reqHost, "response")) {
-                        if (rule.type.equals("delay") && rule.delayMs > 0) {
+                        if (rule.type.equals("delay") && rule.delayMs > 0 && !"both".equals(rule.stage)) {
                             Rules.markHit(rule, r);
                             sleepDelay(rule.delayMs);
                         } else if (rule.type.equals("respHeader")) {
@@ -1748,12 +2537,25 @@ public final class Proxy {
                     }
                     r.respHeaders = streamHeaders;
                     r.respHeadSize = respHead.rawHead.length;
+                    // vc831 batch5: SSE without Accept: text/event-stream
+                    // already streamed live here, but was labelled
+                    // HTTP/1.1 and the record body stayed empty until
+                    // the stream ended. Label by Content-Type and
+                    // publish the capture live (500ms throttle).
+                    boolean streamIsSse = nz(respHead.header("Content-Type"))
+                            .toLowerCase(Locale.ROOT).contains("text/event-stream");
+                    if (streamIsSse) {
+                        r.protocol = "SSE";
+                        setTimeout(client, LONG_SO_TIMEOUT_MS);
+                        setTimeout(origin, LONG_SO_TIMEOUT_MS);
+                    }
                     store.notifyChanged();
                     out.write(Http.buildStreamHead(streamLine, streamHeaders,
                             new HashSet<>(Arrays.asList("connection", "keep-alive"))));
                     out.flush();
                     final ByteArrayOutputStream capture = new ByteArrayOutputStream();
                     final Pacer pacer = fDownKbps > 0 ? new Pacer(fDownKbps) : null;
+                    final long[] streamLastNotify = {0};
                     Http.PumpResult pr;
                     try {
                         pr = Http.pumpBody(respHead, oIn, true, method, (b, off, len) -> {
@@ -1762,6 +2564,14 @@ public final class Proxy {
                             if (pacer != null) pacer.await(len);
                             int room = 2 * 1024 * 1024 - capture.size();
                             if (room > 0) capture.write(b, off, Math.min(room, len));
+                            if (streamIsSse) {
+                                long now = System.currentTimeMillis();
+                                if (now - streamLastNotify[0] >= 500) {
+                                    streamLastNotify[0] = now;
+                                    r.respBody = cap(capture.toByteArray());
+                                    store.notifyChanged();
+                                }
+                            }
                         });
                         Http.writeLastChunk(out, pr.trailers);
                     } catch (Exception streamErr) {
@@ -1797,6 +2607,8 @@ public final class Proxy {
                 Http.Message resp = prebuiltResp != null ? prebuiltResp
                         : respHead != null
                         ? Http.readBody(respHead, oIn, true, method, null, 0)
+                        : earlyHead != null
+                        ? Http.readBody(earlyHead, oIn, true, method, null, 0)
                         : Http.read(oIn, true, method);
                 if (resp == null) throw new EOFException("empty response");
                 r.statusCode = Http.statusCode(resp.startLine);
@@ -1815,7 +2627,7 @@ public final class Proxy {
                 String respLineOut = resp.startLine;
                 boolean bodyTouched = false;
                 for (Rules.Rule rule : store.rules.matching(fullUrl, method, reqHost, "response")) {
-                    if (rule.type.equals("delay") && rule.delayMs > 0) {
+                    if (rule.type.equals("delay") && rule.delayMs > 0 && !"both".equals(rule.stage)) {
                         Rules.markHit(rule, r);
                         sleepDelay(rule.delayMs);
                     } else if (rule.type.equals("respHeader")) {
@@ -1894,9 +2706,15 @@ public final class Proxy {
             } catch (Exception e) {
                 closeQuiet(origin); // upstream/handshake/read failure: no leak
                 r.state = "失败";
-                r.note = e.getClass().getSimpleName() + ": " + nz(e.getMessage());
+                r.note = (h2StreamHeadSent[0] ? "h2流式转发中断: " : "")
+                        + e.getClass().getSimpleName() + ": " + nz(e.getMessage());
+                if (h2StreamHeadSent[0]) {
+                    r.respBody = h2Capture.toByteArray();
+                    r.respBodyTruncated = true;
+                }
                 r.respEnd = System.currentTimeMillis();
                 store.notifyChanged();
+                if (h2StreamHeadSent[0]) break; // framing already sent, no 502
                 try {
                     byte[] body = ("YuCapture upstream error: " + r.note).getBytes(StandardCharsets.UTF_8);
                     out.write(Http.build("HTTP/1.1 502 Bad Gateway",
@@ -2001,26 +2819,61 @@ public final class Proxy {
                     "proxy-connection", "connection", "keep-alive", "expect",
                     "proxy-authorization"));
             if (wsFwd) dropH.remove("connection");
+            BufferedInputStream oIn = null;
+            Http.Message earlyHead = null;
             if (pendingBody && (Http.isChunked(req) || Http.contentLength(req) > 0)) {
                 send100Continue(req, clientOut);
                 oOut.write(Http.buildStreamHead(method + " " + path + " HTTP/1.1", fwd, dropH));
                 oOut.flush();
-                Http.PumpResult pr = Http.pumpBody(req, bin, false, null, (b, off, len) -> {
-                    Http.writeChunk(oOut, b, off, len);
-                    oOut.flush();
-                });
-                Http.writeLastChunk(oOut, pr.trailers);
+                // Same early-response handling as the recorded path.
+                oIn = new BufferedInputStream(origin.getInputStream());
+                EarlyHeadReader reader = new EarlyHeadReader();
+                reader.start(oIn, method);
+                int origClientTimeout = 0;
+                try { origClientTimeout = client.getSoTimeout(); }
+                catch (Exception ignored) {}
+                setTimeout(client, 200);
+                try {
+                    Http.PumpResult pr = Http.pumpBody(req,
+                            new PollingInputStream(bin,
+                                    reader::shouldStopUpload),
+                            false, null, (b, off, len) -> {
+                        Http.writeChunk(oOut, b, off, len);
+                        oOut.flush();
+                    });
+                    Http.writeLastChunk(oOut, pr.trailers);
+                } catch (EarlyResponseException early) {
+                    clientClose = true;
+                } catch (Exception pumpErr) {
+                    if (reader.head != null
+                            && Http.statusCode(reader.head.startLine) >= 300) {
+                        clientClose = true;
+                    } else {
+                        closeQuiet(origin);
+                        reader.joinQuiet();
+                        throw pumpErr;
+                    }
+                } finally {
+                    setTimeout(client, origClientTimeout);
+                }
+                if (!reader.joinQuiet(35000)) {
+                    closeQuiet(origin);
+                    reader.joinQuiet();
+                }
+                earlyHead = reader.head;
             } else {
                 oOut.write(Http.build(method + " " + path + " HTTP/1.1", fwd, req.body, dropH));
                 oOut.flush();
             }
-            BufferedInputStream oIn = new BufferedInputStream(origin.getInputStream());
+            if (oIn == null)
+                oIn = new BufferedInputStream(origin.getInputStream());
             boolean wantWs = "websocket".equalsIgnoreCase(nz(req.header("Upgrade")));
             boolean wantSse = nz(req.header("Accept")).toLowerCase(Locale.ROOT).contains("text/event-stream");
             if (wantWs || wantSse) {
                 setTimeout(client, LONG_SO_TIMEOUT_MS);
                 setTimeout(origin, LONG_SO_TIMEOUT_MS);
-                Http.Message head = Http.readHead(oIn);
+                Http.Message head = earlyHead != null ? earlyHead
+                        : Http.readHead(oIn);
                 if (head == null) throw new EOFException("empty response");
                 out.write(head.rawHead); out.flush();
                 if (wantWs && Http.statusCode(head.startLine) == 101) {
@@ -2039,7 +2892,8 @@ public final class Proxy {
                 closeQuiet(origin);
                 return false; // long-lived stream consumed the connection
             }
-            Http.Message head = Http.readHead(oIn);
+            Http.Message head = earlyHead != null ? earlyHead
+                    : Http.readHead(oIn);
             if (head == null) throw new EOFException("empty response");
             if (req.startLine.endsWith("HTTP/1.0") && !Http.noBody(head, true, method)) {
                 Http.Message resp = Http.readBody(head, oIn, true, method, null, 0);
@@ -2168,15 +3022,21 @@ public final class Proxy {
                     // client frames are masked; parse for display, forward raw rebuilt masked
                     Ws.Frame f = Ws.forwardOne(clientIn, oOut, true);
                     if (f == null) break;
+                    long nowN = System.currentTimeMillis();
                     synchronized (frames) {
                         appendFrameRecord(frames, "→ ", f);
-                        r.respBody = cap(frames.toString().getBytes(StandardCharsets.UTF_8));
+                        // Copying the whole frame log per frame is O(n^2)
+                        // on chatty sockets; refresh at notify cadence.
+                        if (nowN - lastNotify[0] > 500)
+                            r.respBody = cap(frames.toString().getBytes(StandardCharsets.UTF_8));
                     }
-                    long nowN = System.currentTimeMillis();
                     if (nowN - lastNotify[0] > 500) { lastNotify[0] = nowN; store.notifyChanged(); }
                     if (f.opcode == 8) break;
                 }
             } catch (Exception ignored) {}
+            synchronized (frames) {
+                r.respBody = cap(frames.toString().getBytes(StandardCharsets.UTF_8));
+            }
             try { origin.shutdownOutput(); } catch (Exception ignored) {}
             // grace for peer close echo, then force-close so down thread exits
             Thread killer = new Thread(() -> {
@@ -2191,20 +3051,30 @@ public final class Proxy {
             while (true) {
                 Ws.Frame f = Ws.forwardOne(originIn, cOut, false);
                 if (f == null) break;
+                long nowN2 = System.currentTimeMillis();
                 synchronized (frames) {
                     appendFrameRecord(frames, "← ", f);
-                    r.respBody = cap(frames.toString().getBytes(StandardCharsets.UTF_8));
+                    if (nowN2 - lastNotify[0] > 500)
+                        r.respBody = cap(frames.toString().getBytes(StandardCharsets.UTF_8));
                     r.respRawSize += f.totalLen>=0?f.totalLen:f.payload.length;
                 }
-                long nowN2 = System.currentTimeMillis();
                 if (nowN2 - lastNotify[0] > 500) { lastNotify[0] = nowN2; store.notifyChanged(); }
                 if (f.opcode == 8) break;
             }
         } catch (Exception ignored) {}
+        synchronized (frames) {
+            r.respBody = cap(frames.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        store.notifyChanged();
     }
     private void streamForward(InputStream oIn, OutputStream out, Record r, Http.Message head) {
         ByteArrayOutputStream recorded = new ByteArrayOutputStream();
         long[] lastNotify = {0};
+        // vc847: true-SSE (no CL/chunked) never set respRawSize/
+        // respBodyTotal, so the list showed only the request size
+        // (146 B for a 1.6 KB stream) and HAR bodySize was wrong.
+        long[] totalBody = {0};
+        long headSize = head != null && head.rawHead != null ? head.rawHead.length : 0;
         try {
             if (Http.isChunked(head) || Http.contentLength(head) >= 0) {
                 // Validated framing (chunk size/trailing line/CL) via
@@ -2220,21 +3090,29 @@ public final class Proxy {
                             if (recorded.size() < 2 * 1024 * 1024)
                                 recorded.write(b, off,
                                         Math.min(len, 2 * 1024 * 1024 - recorded.size()));
+                            totalBody[0] += len;
                             long now = System.currentTimeMillis();
                             if (r != null && now - lastNotify[0] >= 500) {
                                 lastNotify[0] = now;
                                 r.respBody = cap(recorded.toByteArray());
-                                r.respRawSize = recorded.size();
+                                r.respBodyTotal = totalBody[0];
+                                r.respRawSize = headSize + totalBody[0];
                                 store.notifyChanged();
                             }
                         });
                 if (chunked) Http.writeLastChunk(out, pr.trailers);
-                if (r != null) r.respTrailers = pr.trailers;
+                if (r != null) {
+                    r.respTrailers = pr.trailers;
+                    totalBody[0] = pr.bodyBytes;
+                    r.respBodyTotal = pr.bodyBytes;
+                    r.respRawSize = headSize + pr.rawBytes;
+                }
             } else {
                 // No CL, not chunked: stream until close (true SSE).
                 byte[] buf = new byte[8192]; int n;
                 while ((n = oIn.read(buf)) != -1) {
                     out.write(buf, 0, n); out.flush();
+                    totalBody[0] += n;
                     if (recorded.size() < 2 * 1024 * 1024)
                         recorded.write(buf, 0,
                                 Math.min(n, 2 * 1024 * 1024 - recorded.size()));
@@ -2242,12 +3120,30 @@ public final class Proxy {
                     if (r != null && now - lastNotify[0] >= 500) {
                         lastNotify[0] = now;
                         r.respBody = cap(recorded.toByteArray());
+                        r.respBodyTotal = totalBody[0];
+                        r.respRawSize = headSize + totalBody[0];
                         store.notifyChanged();
                     }
                 }
+                if (r != null) {
+                    r.respBodyTotal = totalBody[0];
+                    r.respRawSize = headSize + totalBody[0];
+                }
             }
         } catch (Exception ignored) {}
-        if (r != null) r.respBody = cap(recorded.toByteArray());
+        if (r != null) {
+            r.respBody = cap(recorded.toByteArray());
+            if (r.respBodyTotal < totalBody[0]) r.respBodyTotal = totalBody[0];
+            if (r.respRawSize <= 0 && totalBody[0] > 0)
+                r.respRawSize = headSize + totalBody[0];
+            if (totalBody[0] > recorded.size()) {
+                r.respBodyTruncated = true;
+                String note = "大Body流式转发，记录仅保留前2MB（共"
+                        + totalBody[0] + "字节）";
+                if (!r.note.contains(note))
+                    r.note = (r.note.isEmpty() ? "" : r.note + " ") + note;
+            }
+        }
     }
     private volatile SSLSocketFactory upstreamFactoryCache;
     private final Object factoryLock = new Object();
@@ -2473,11 +3369,19 @@ public final class Proxy {
                           String dir, StringBuilder log, Record r) {
         try {
             OutputStream out = to.getOutputStream();
-            java.io.ByteArrayOutputStream pending = new java.io.ByteArrayOutputStream();
+            // Incremental pending buffer with offset: the old code
+            // copied the whole pending packet (toByteArray) and
+            // reparsed from byte 0 on EVERY socket read, O(n^2) on a
+            // large/slow PUBLISH. Compact only when offset is large.
+            byte[] pending = new byte[16384];
+            int pOff = 0, pLen = 0;
             boolean capturing = true;
+            long lastNotify = 0;
             if (first != null && firstLen > 0) {
                 out.write(first, 0, firstLen); out.flush();
-                pending.write(first, 0, firstLen);
+                if (firstLen > pending.length) pending = new byte[firstLen];
+                System.arraycopy(first, 0, pending, 0, firstLen);
+                pLen = firstLen;
                 r.reqRawSize += firstLen;
             }
             byte[] buf = new byte[16384]; int n;
@@ -2485,12 +3389,24 @@ public final class Proxy {
                 out.write(buf, 0, n); out.flush();
                 if (dir.equals("→")) r.reqRawSize += n; else r.respRawSize += n;
                 if (capturing) {
-                    pending.write(buf, 0, n);
-                    byte[] data = pending.toByteArray();
+                    if (pOff + pLen + n > pending.length) {
+                        if (pOff > 0) {
+                            System.arraycopy(pending, pOff, pending, 0, pLen);
+                            pOff = 0;
+                        }
+                        if (pLen + n > pending.length) {
+                            byte[] np = new byte[Math.max(pending.length * 2, pLen + n)];
+                            System.arraycopy(pending, 0, np, 0, pLen);
+                            pending = np;
+                        }
+                    }
+                    System.arraycopy(buf, 0, pending, pOff + pLen, n);
+                    pLen += n;
                     java.util.List<Mqtt.Packet> pk = new java.util.ArrayList<>();
-                    int used = Mqtt.frame(data, 0, data.length, pk);
-                    synchronized (log) {
+                    int used = Mqtt.frame(pending, pOff, pLen, pk);
+                    if (!pk.isEmpty()) synchronized (log) {
                         for (Mqtt.Packet p : pk) {
+                            if (log.length() >= 65536) break;
                             log.append(dir).append(' ').append(p.typeName)
                                .append(" len=").append(p.totalLength);
                             if (!p.topic.isEmpty()) log.append(" topic=").append(p.topic);
@@ -2499,12 +3415,14 @@ public final class Proxy {
                             log.append('\n');
                         }
                     }
-                    pending.reset();
-                    if (used < data.length) {
-                        if (data.length - used > 4 * 1024 * 1024) capturing = false; // oversize: relay only
-                        else pending.write(data, used, data.length - used);
+                    pOff += used; pLen -= used;
+                    if (pLen == 0) pOff = 0;
+                    else if (pLen > 4 * 1024 * 1024) capturing = false; // oversize: relay only
+                    long now = System.currentTimeMillis();
+                    if (!pk.isEmpty() && now - lastNotify > 500) {
+                        lastNotify = now;
+                        store.notifyChanged();
                     }
-                    if (!pk.isEmpty()) store.notifyChanged();
                 }
             }
         } catch (Exception ignored) {}
@@ -2612,6 +3530,19 @@ public final class Proxy {
         return port == defaultPort ? h : h + ":" + port;
     }
     private static String nz(String s) { return s == null ? "" : s; }
+    /** Whole file or null when it exceeds cap (checked while reading,
+     *  so a file growing between length() and read cannot OOM us). */
+    static byte[] readCappedFile(java.io.File f, long cap) {
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            ByteArrayOutputStream o = new ByteArrayOutputStream();
+            byte[] buf = new byte[32768]; int r;
+            while ((r = in.read(buf)) != -1) {
+                if (r > cap - o.size()) return null;
+                o.write(buf, 0, r);
+            }
+            return o.toByteArray();
+        } catch (Exception e) { return null; }
+    }
     private static byte[] cap(byte[] b) {
         if (b == null) return new byte[0];
         return b.length > 8 * 1024 * 1024 ? Arrays.copyOf(b, 8 * 1024 * 1024) : b;

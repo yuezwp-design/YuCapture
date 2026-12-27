@@ -41,8 +41,12 @@ public final class Ca {
     static final int LEAF_CACHE_MAX = 256;
     // Access-ordered LRU, all access synchronized on the map itself; leaf
     // generation happens outside the lock so handshakes don't serialize.
-    private final Map<String, SSLContext> leafCache =
-            new LinkedHashMap<String, SSLContext>(64, 0.75f, true);
+    private static final class LeafEntry {
+        final SSLContext ctx; final long notAfter;
+        LeafEntry(SSLContext ctx, long notAfter) { this.ctx = ctx; this.notAfter = notAfter; }
+    }
+    private final Map<String, LeafEntry> leafCache =
+            new LinkedHashMap<String, LeafEntry>(64, 0.75f, true);
 
     public Ca(File dir) { this.dir = dir; }
 
@@ -84,7 +88,7 @@ public final class Ca {
             }
             if (keyF.exists() && certF.exists()) {
                 try {
-                    byte[] kb = readAll(keyF);
+                    byte[] kb = readAll(keyF, 256 * 1024);
                     PrivateKey pk = KeyFactory.getInstance("EC", "BC")
                             .generatePrivate(new PKCS8EncodedKeySpec(kb));
                     CertificateFactory cf = CertificateFactory.getInstance("X.509");
@@ -162,12 +166,46 @@ public final class Ca {
         if (pk == null) throw new IllegalArgumentException("没有私钥");
         if (cert.getBasicConstraints() < 0)
             throw new IllegalArgumentException("该证书不是 CA 证书（basicConstraints 非 CA）");
+        // keyUsage present without keyCertSign: strict verifiers reject
+        // every leaf this CA signs, which looked like "decrypt always
+        // fails". Absent keyUsage means all usages (RFC 5280), allowed.
+        boolean[] ku = cert.getKeyUsage();
+        if (ku != null && (ku.length <= 5 || !ku[5]))
+            throw new IllegalArgumentException(
+                    "CA 证书 keyUsage 缺少 keyCertSign，不能签发叶子证书");
+        // SHA1/MD5-signed CA certs are rejected by modern verifiers even
+        // as trust anchors in some stacks; fail at import with a reason
+        // instead of per-host handshake failures later.
+        String sigAlg = cert.getSigAlgName() == null ? ""
+                : cert.getSigAlgName().toUpperCase(Locale.ROOT);
+        // OID check too: BC-converted EC certs report getSigAlgName()
+        // as plain "ECDSA" even when signed with SHA1.
+        String sigOid = cert.getSigAlgOID() == null ? "" : cert.getSigAlgOID();
+        boolean weakSig = sigAlg.contains("SHA1") || sigAlg.contains("SHA-1")
+                || sigAlg.contains("MD5") || sigAlg.contains("MD2")
+                || sigOid.equals("1.2.840.10045.4.1")   // SHA1withECDSA
+                || sigOid.equals("1.2.840.10040.4.3")   // SHA1withDSA
+                || sigOid.equals("1.2.840.113549.1.1.5") // SHA1withRSA
+                || sigOid.equals("1.2.840.113549.1.1.4") // MD5withRSA
+                || sigOid.equals("1.2.840.113549.1.1.2"); // MD2withRSA
+        if (weakSig)
+            throw new IllegalArgumentException(
+                    "CA 证书签名算法太弱（" + cert.getSigAlgName()
+                    + "/" + sigOid + "），请用 SHA256 重新签发");
         cert.checkValidity(); // expired / not-yet-valid -> CertificateException
         if (!"EC".equals(pk.getAlgorithm())
                 || !"EC".equals(cert.getPublicKey().getAlgorithm()))
             throw new IllegalArgumentException("CA 密钥必须是 EC（当前私钥 "
                     + pk.getAlgorithm() + " / 公钥 "
                     + cert.getPublicKey().getAlgorithm() + "）");
+        // A weak-curve CA (P-192/P-224 from an imported p12) would sign
+        // every leaf with a breakable key; require >=256-bit field.
+        if (cert.getPublicKey() instanceof java.security.interfaces.ECPublicKey) {
+            int bits = ((java.security.interfaces.ECPublicKey) cert.getPublicKey())
+                    .getParams().getCurve().getField().getFieldSize();
+            if (bits < 256)
+                throw new IllegalArgumentException("CA 曲线太弱（" + bits + " 位，需 >=256）");
+        }
         byte[] probe = "YuCapture CA key check".getBytes(StandardCharsets.UTF_8);
         Signature signer = Signature.getInstance("SHA256withECDSA", "BC");
         signer.initSign(pk);
@@ -221,6 +259,8 @@ public final class Ca {
      *  private/public key match before touching disk or memory, so a bad
      *  import leaves the previous CA fully intact; leaf cache is cleared. */
     public synchronized void importP12(byte[] data, char[] password) throws Exception {
+        if (data == null || data.length == 0 || data.length > 1024 * 1024)
+            throw new IllegalArgumentException("p12 文件为空或过大（>1MB）");
         ensureProvider();
         KeyStore ks = KeyStore.getInstance("PKCS12", "BC");
         ks.load(new ByteArrayInputStream(data), password);
@@ -259,21 +299,31 @@ public final class Ca {
     public SSLContext serverContext(String host, javax.net.ssl.TrustManager[] tms) throws Exception {
         // Host goes into cert CN/SAN: reject anything that is not a
         // plain hostname or IP literal (RDN injection / broken leaf).
-        if (host == null || !host.matches(
-                "[A-Za-z0-9._-]{1,253}|[0-9a-fA-F:]{2,45}"))
-            throw new IllegalArgumentException("bad host for leaf cert");
+        host = normalizeLeafHost(host);
         if (tms == null) synchronized (leafCache) {
-            SSLContext hit = leafCache.get(host);
-            if (hit != null) return hit;
+            LeafEntry hit = leafCache.get(host);
+            // Cached leaves expire (364d / CA expiry): serving an expired
+            // leaf from cache breaks every handshake for that host until
+            // restart. Evict a day early and regenerate.
+            if (hit != null && hit.notAfter > System.currentTimeMillis() + 86400000L)
+                return hit.ctx;
+            if (hit != null) leafCache.remove(host);
         }
         Material m = snapshot();
+        if (m.cert.getNotAfter().getTime() <= System.currentTimeMillis())
+            throw new IllegalStateException("CA 证书已过期，请重新生成或导入 CA 后再解密");
         KeyPair kp = leafKeyPair();
         X500Name issuer = X500Name.getInstance(m.cert.getSubjectX500Principal().getEncoded());
-        X500Name subject = new X500Name("CN=" + host);
+        // CN is capped at 64 chars (ub-common-name): a long hostname
+        // in CN makes strict verifiers reject the leaf; SAN carries
+        // the real name, so fall back to a fixed CN past the cap.
+        X500Name subject = new X500Name(
+                "CN=" + (host.length() <= 64 ? host : "YuCapture"));
         long now = System.currentTimeMillis();
+        long leafNotAfter = Math.min(now + 364L * 86400000L, m.cert.getNotAfter().getTime());
         JcaX509v3CertificateBuilder b = new JcaX509v3CertificateBuilder(
                 issuer, serial(), new Date(now - 86400000L),
-                new Date(Math.min(now + 364L * 86400000L, m.cert.getNotAfter().getTime())), subject, kp.getPublic());
+                new Date(leafNotAfter), subject, kp.getPublic());
         GeneralNames san = isIp(host)
                 ? new GeneralNames(new GeneralName(GeneralName.iPAddress, host))
                 : new GeneralNames(new GeneralName(GeneralName.dNSName, host));
@@ -298,9 +348,10 @@ public final class Ca {
         if (tms == null && current != null && current.generation == m.generation) {
             synchronized (leafCache) {
                 // Another thread may have won the race; keep the first.
-                SSLContext prev = leafCache.get(host);
-                if (prev != null) return prev;
-                leafCache.put(host, ctx);
+                LeafEntry prev = leafCache.get(host);
+                if (prev != null && prev.notAfter > System.currentTimeMillis() + 86400000L)
+                    return prev.ctx;
+                leafCache.put(host, new LeafEntry(ctx, leafNotAfter));
                 while (leafCache.size() > LEAF_CACHE_MAX) {
                     Iterator<String> it = leafCache.keySet().iterator();
                     it.next(); it.remove(); // eldest (access-ordered)
@@ -308,6 +359,63 @@ public final class Ca {
             }
         }
         return ctx;
+    }
+
+    /** Canonical leaf host: CONNECT/SNI may carry case, a trailing dot
+     *  or [IPv6] brackets; SAN/cache must use one form or verification
+     *  and cache lookups miss. Rejects label shapes a verifier would
+     *  refuse anyway (empty/overlong labels, leading/trailing hyphen,
+     *  dotted-quad lookalikes with bad octets). Underscore LAN names
+     *  stay allowed (best-effort leaf). */
+    static String normalizeLeafHost(String host) {
+        if (host == null) throw new IllegalArgumentException("bad host for leaf cert");
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2)
+            h = h.substring(1, h.length() - 1);
+        if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if (h.isEmpty() || h.length() > 253)
+            throw new IllegalArgumentException("bad host for leaf cert");
+        if (h.contains(":")) {
+            // Real IPv6 validation (incl. ::ffff:1.2.3.4 mapped form,
+            // which the old [0-9a-f:] regex rejected): malformed
+            // literals like 1::2::3 or 12345::1 used to pass here and
+            // only blow up inside leaf generation.
+            if (!h.matches("[0-9a-f:.]{2,45}"))
+                throw new IllegalArgumentException("bad host for leaf cert");
+            try {
+                // getByName collapses ::ffff:1.2.3.4 to Inet4Address;
+                // a colon literal that parses at all is a valid v6 form.
+                java.net.InetAddress.getByName(h);
+            } catch (java.net.UnknownHostException e) {
+                throw new IllegalArgumentException("bad host for leaf cert");
+            }
+            // Embedded dotted quad (::ffff:01.2.3.4) must be strict too.
+            int lastColon = h.lastIndexOf(':');
+            String tail = h.substring(lastColon + 1);
+            if (tail.contains(".") && !isIp(tail))
+                throw new IllegalArgumentException("bad host for leaf cert");
+            return h;
+        }
+        if (!h.matches("[a-z0-9._-]+") || h.contains("..")
+                || h.startsWith(".") || h.endsWith("."))
+            throw new IllegalArgumentException("bad host for leaf cert");
+        boolean allNumeric = true;
+        for (String label : h.split("\\.")) {
+            if (label.isEmpty() || label.length() > 63
+                    || label.startsWith("-") || label.endsWith("-"))
+                throw new IllegalArgumentException("bad host for leaf cert");
+            // inet_aton forms (0x7f.1, 0x7f000001) are IP lookalikes,
+            // not DNS names a verifier accepts in a SAN.
+            if (!label.matches("[0-9]+")
+                    && !label.matches("0x[0-9a-f]+")) allNumeric = false;
+        }
+        // All-numeric hosts must be a strict dotted quad: 999.1.1.1,
+        // 01.2.3.4 (leading zero = octal to some parsers), 1.2.3 and
+        // 1.2.3.4.5 are neither valid IP SANs nor sane DNS SANs, and
+        // strict verifiers reject the leaf.
+        if (allNumeric && !isIp(h))
+            throw new IllegalArgumentException("bad host for leaf cert");
+        return h;
     }
 
     /** Test/diagnostic hook: current leaf-cache occupancy. */
@@ -356,22 +464,29 @@ public final class Ca {
     }
 
     static boolean isIp(String h) {
-        if (h.contains(":")) return h.matches("[0-9a-fA-F:]+");
-        String[] p = h.split("\\.");
+        if (h.contains(":")) return h.matches("[0-9a-fA-F:.]+");
+        String[] p = h.split("\\.", -1);
         if (p.length != 4) return false;
         for (String x : p) {
             if (x.isEmpty() || x.length() > 3) return false;
-            try { if (Integer.parseInt(x) > 255) return false; }
-            catch (Exception e) { return false; }
+            // Strict decimal octet: digits only, no sign, no leading
+            // zero (01 is octal to inet_aton-style parsers).
+            if (!x.matches("0|[1-9][0-9]*")) return false;
+            if (Integer.parseInt(x) > 255) return false;
         }
         return true;
     }
 
-    private static byte[] readAll(File f) throws IOException {
+    /** Capped read: a corrupt/huge on-disk CA file must fall back to
+     *  regeneration (loadOrCreate catches), not OOM the process. */
+    private static byte[] readAll(File f, int cap) throws IOException {
         try (InputStream in = new FileInputStream(f)) {
             ByteArrayOutputStream o = new ByteArrayOutputStream();
             byte[] buf = new byte[8192]; int r;
-            while ((r = in.read(buf)) != -1) o.write(buf, 0, r);
+            while ((r = in.read(buf)) != -1) {
+                if (r > cap - o.size()) throw new IOException("file too large: " + f.getName());
+                o.write(buf, 0, r);
+            }
             return o.toByteArray();
         }
     }

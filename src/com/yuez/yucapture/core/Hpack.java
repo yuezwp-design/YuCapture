@@ -26,7 +26,8 @@ public final class Hpack {
     private final List<String[]> dynamic=new ArrayList<>();
     private int dynamicSize=0;
     private int maxDynamic=4096;
-    static int entrySize(String[] e){return e[0].length()+e[1].length()+32;}
+    static int entrySize(String[] e){return e[0].getBytes(StandardCharsets.UTF_8).length
+            +e[1].getBytes(StandardCharsets.UTF_8).length+32;}
     String[] entry(int index){
         if(index<=0)return null;
         if(index<=STATIC.length)return STATIC[index-1];
@@ -48,16 +49,21 @@ public final class Hpack {
             if((b&0x80)!=0){
                 int idx=readInt(block,pos,7);
                 String[] e=entry(idx);
-                if(e!=null)out.add(new String[]{e[0],e[1]});
+                if(e==null)throw new IOException("bad hpack indexed "+idx);
+                out.add(new String[]{e[0],e[1]});
             }else if((b&0xc0)==0x40){
                 int idx=readInt(block,pos,6);
                 String[] en=idx==0?null:entry(idx); if(idx!=0&&en==null)throw new IOException("bad hpack index "+idx);
                 String name=idx==0?readString(block,pos):en[0];
                 String value=readString(block,pos);
+                checkName(name);
                 out.add(new String[]{name,value});
                 addDynamic(name,value);
             }else if((b&0xe0)==0x20){
-                maxDynamic=Math.min(readInt(block,pos,5),65536);
+                if(!out.isEmpty())throw new IOException("hpack table size update not at block start");
+                int nd=readInt(block,pos,5);
+                if(nd>4096)throw new IOException("hpack table size exceeds SETTINGS 4096: "+nd);
+                maxDynamic=nd;
                 while(dynamicSize>maxDynamic&&!dynamic.isEmpty())
                     dynamicSize-=entrySize(dynamic.remove(dynamic.size()-1));
             }else{
@@ -66,10 +72,22 @@ public final class Hpack {
                 String[] en=idx==0?null:entry(idx); if(idx!=0&&en==null)throw new IOException("bad hpack index "+idx);
                 String name=idx==0?readString(block,pos):en[0];
                 String value=readString(block,pos);
+                checkName(name);
                 out.add(new String[]{name,value});
             }
         }
         return out;
+    }
+    /** Empty names, whitespace/CTL, or a colon anywhere but the
+     *  pseudo-header prefix are malformed field names; an empty name
+     *  used to decode fine and only vanish later at the HTTP/1.1 hop. */
+    static void checkName(String name) throws IOException {
+        if(name==null||name.isEmpty())throw new IOException("hpack empty header name");
+        for(int i=0;i<name.length();i++){char c=name.charAt(i);
+            if(c<=0x20||c==0x7f||(c==':'&&i!=0))
+                throw new IOException("hpack bad header name "+name);}
+        if(name.length()==1&&name.charAt(0)==':')
+            throw new IOException("hpack bad header name :");
     }
     static int readInt(byte[] d,int[] pos,int prefixBits) throws IOException {
         if(pos[0]>=d.length)throw new IOException("hpack int overflow");
@@ -77,11 +95,13 @@ public final class Hpack {
         int value=d[pos[0]++]&mask;
         if(value<mask)return value;
         int shift=0;
-        while(pos[0]<d.length){
+        while(true){
+            if(pos[0]>=d.length)throw new IOException("hpack int truncated");
             int b=d[pos[0]++]&0xff;
             if(shift>28)throw new IOException("hpack int too large");
-            value+=(b&0x7f)<<shift;
-            if(value<0)throw new IOException("hpack int overflow");
+            long nv=(long)value+((long)(b&0x7f)<<shift);
+            if(nv>Integer.MAX_VALUE)throw new IOException("hpack int overflow");
+            value=(int)nv;
             shift+=7;
             if((b&0x80)==0)break;
         }
@@ -91,11 +111,19 @@ public final class Hpack {
         if(pos[0]>=d.length)throw new IOException("hpack string overflow");
         boolean huffman=(d[pos[0]]&0x80)!=0;
         int len=readInt(d,pos,7);
-        if(pos[0]+len>d.length)throw new IOException("hpack string overflow");
+        // pos+len overflows int for len near 2^31 and bypassed the check,
+        // throwing IllegalArgumentException past IOException callers.
+        if(len<0||len>d.length-pos[0])throw new IOException("hpack string overflow");
         byte[] raw=Arrays.copyOfRange(d,pos[0],pos[0]+len);
         pos[0]+=len;
         byte[] decoded=huffman?huffmanDecode(raw):raw;
-        return new String(decoded,StandardCharsets.UTF_8);
+        String s=new String(decoded,StandardCharsets.UTF_8);
+        // CR/LF/NUL in a decoded name/value becomes header injection when
+        // re-emitted on the HTTP/1.1 hop.
+        for(int i=0;i<s.length();i++){char c=s.charAt(i);
+            if((c<0x20&&c!='\t')||c==0x7f)
+                throw new IOException("hpack control char in string");}
+        return s;
     }
     // Huffman decode via code tree walk
     static final class Node{Node[] child=new Node[2];int sym=-1;}
@@ -117,18 +145,25 @@ public final class Hpack {
     public static byte[] huffmanDecode(byte[] data) throws IOException {
         ByteArrayOutputStream out=new ByteArrayOutputStream();
         Node root=tree();Node n=root;
+        int pendingBits=0;boolean pendingAllOnes=true;
         for(byte bb:data){
             for(int i=7;i>=0;i--){
                 int bit=(bb>>i)&1;
                 n=n.child[bit];
                 if(n==null)throw new IOException("bad huffman code");
+                pendingBits++;if(bit==0)pendingAllOnes=false;
                 if(n.sym>=0){
                     if(n.sym==256)throw new IOException("EOS in huffman string");
                     out.write(n.sym);
-                    n=root;
+                    n=root;pendingBits=0;pendingAllOnes=true;
                 }
             }
         }
+        // RFC 7541 5.2: padding is the most-significant bits of EOS (all
+        // ones), strictly fewer than 8 bits. Anything else is a truncated
+        // symbol that the old code silently dropped.
+        if(n!=root&&(!pendingAllOnes||pendingBits>=8))
+            throw new IOException("bad huffman padding/truncated symbol");
         return out.toByteArray();
     }
     public static byte[] huffmanEncode(byte[] data){
@@ -152,10 +187,12 @@ public final class Hpack {
     /** Encode headers as literal-without-indexing, plain strings. */
     public static byte[] encode(List<String[]> headers){
         ByteArrayOutputStream out=new ByteArrayOutputStream();
+        if(headers==null)return new byte[0];
         for(String[] h:headers){
+            if(h==null||h.length<2)continue;
             out.write(0x00);
-            writeString(out,h[0]);
-            writeString(out,h[1]);
+            writeString(out,h[0]==null?"":h[0]);
+            writeString(out,h[1]==null?"":h[1]);
         }
         return out.toByteArray();
     }

@@ -68,6 +68,7 @@ public final class Qr {
 
     /** Returns module matrix [y][x], true=dark, or null if too long. */
     public static boolean[][] encode(String text) {
+        if (text == null) return null;
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         int version = -1;
         for (int v = 0; v < TABLE.length; v++) {

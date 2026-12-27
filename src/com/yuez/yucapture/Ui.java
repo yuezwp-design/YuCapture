@@ -57,13 +57,57 @@ public final class Ui {
         // banner brown as small text is unreadable, white on bright
         // accent button is unreadable.
         warnText=dark?0xFFF2C14E:0xFFB45309;
-        readGrey=dark?0xFF677075:0xFF9AA39E;
-        accentText=dark?accent:darken(accent,0.78f);
-        onAccent=luminance(accent)>0.35?0xFF212121:0xFFFFFFFF;
+        readGrey=dark?0xFF8A949A:0xFF64716A; // vc827: read rows were ~2.3-3.2:1, keep >=4.5:1
+        // vc836: fixed darken(0.78)/raw-accent text failed WCAG for
+        // several accents (light yellow 2.9:1, dark indigo 3.6:1,
+        // chip text on accentSoft down to 2.5:1) and the simple-
+        // luminance onAccent threshold picked the worse side for
+        // blue/purple/grey (2.6-3.1:1 where white gives 5+:1).
+        // Derive both from real contrast instead.
+        accentText=readableOn(accent,dark,
+            new int[]{bg,surface,composite(accentSoft,bg)});
+        onAccent=contrast(0xFF000000,accent)>=contrast(0xFFFFFFFF,accent)
+            ?0xFF000000:0xFFFFFFFF;
     }
+    /** WCAG relative luminance. */
     static double luminance(int c){
-        double r=((c>>16)&0xff)/255.0,g=((c>>8)&0xff)/255.0,b=(c&0xff)/255.0;
-        return 0.2126*r+0.7152*g+0.0722*b;
+        return 0.2126*lin((c>>16)&0xff)+0.7152*lin((c>>8)&0xff)
+            +0.0722*lin(c&0xff);
+    }
+    private static double lin(int v){
+        double x=v/255.0;
+        return x<=0.04045?x/12.92:Math.pow((x+0.055)/1.055,2.4);
+    }
+    static double contrast(int a,int b){
+        double x=luminance(a),y=luminance(b);
+        return (Math.max(x,y)+0.05)/(Math.min(x,y)+0.05);
+    }
+    /** Alpha-composite fg over opaque bg (custom accentSoft is 20% alpha). */
+    static int composite(int fg,int bg){
+        int a=(fg>>>24)&0xff;
+        if(a==0xff)return fg;
+        int r=(((fg>>16)&0xff)*a+((bg>>16)&0xff)*(255-a))/255;
+        int g=(((fg>>8)&0xff)*a+((bg>>8)&0xff)*(255-a))/255;
+        int b=((fg&0xff)*a+(bg&0xff)*(255-a))/255;
+        return 0xFF000000|(r<<16)|(g<<8)|b;
+    }
+    /** Blend accent toward white (dark theme) or black (light) until
+     *  it reads >=4.5:1 on every background it is drawn on. */
+    static int readableOn(int accent,boolean dark,int[] bgs){
+        int c=accent;
+        for(int i=0;i<40;i++){
+            boolean ok=true;
+            for(int bg:bgs)if(contrast(c,bg)<4.5){ok=false;break;}
+            if(ok)return c;
+            c=blend(c,dark?0xFFFFFFFF:0xFF000000,0.08f);
+        }
+        return c;
+    }
+    static int blend(int c,int to,float f){
+        int r=(int)(((c>>16)&0xff)+(((to>>16)&0xff)-((c>>16)&0xff))*f);
+        int g=(int)(((c>>8)&0xff)+(((to>>8)&0xff)-((c>>8)&0xff))*f);
+        int b=(int)((c&0xff)+((to&0xff)-(c&0xff))*f);
+        return 0xFF000000|(r<<16)|(g<<8)|b;
     }
     static int darken(int c,float f){
         int r=(int)(((c>>16)&0xff)*f),g=(int)(((c>>8)&0xff)*f),b=(int)((c&0xff)*f);
@@ -100,7 +144,7 @@ public final class Ui {
         r.setPadding(dp(c,14),dp(c,7),dp(c,10),dp(c,7));
         r.setMinimumHeight(dp(c,46));
         if(icon!=null){
-            r.addView(new IconView(c,icon,text,22));
+            r.addView(new IconView(c,icon,text,20));
             Space sp=new Space(c);sp.setLayoutParams(new LinearLayout.LayoutParams(dp(c,14),1));r.addView(sp);}
         TextView t=tv(c,title,15f,text,false);
         t.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
@@ -109,7 +153,7 @@ public final class Ui {
         if(value!=null&&!value.isEmpty()){
             TextView v=tv(c,value,13f,sub,false);
             v.setSingleLine(true);v.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            v.setMaxWidth(dp(c,150));r.addView(v);
+            v.setMaxWidth(dp(c,190));r.addView(v);
             Space sp2=new Space(c);sp2.setLayoutParams(new LinearLayout.LayoutParams(dp(c,4),1));r.addView(sp2);}
         if(click!=null){
             r.addView(new IconView(c,"chev-right",sub,15));
@@ -122,7 +166,7 @@ public final class Ui {
     /** Two-line row: icon tile + title + grey subtitle (long text wraps, never truncated pill). */
     public View menuRowSub(Context c,String icon,String title,String subText,Runnable click){
         LinearLayout r=row(c);r.setPadding(dp(c,14),dp(c,7),dp(c,10),dp(c,7));r.setMinimumHeight(dp(c,46));
-        if(icon!=null){r.addView(new IconView(c,icon,text,22));
+        if(icon!=null){r.addView(new IconView(c,icon,text,20));
             Space sp=new Space(c);sp.setLayoutParams(new LinearLayout.LayoutParams(dp(c,14),1));r.addView(sp);}
         LinearLayout col=col(c);col.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
         col.addView(tv(c,title,15f,text,false));
@@ -133,19 +177,34 @@ public final class Ui {
             c.getTheme().resolveAttribute(android.R.attr.selectableItemBackground,out,true);r.setBackgroundResource(out.resourceId);}
         return r;
     }
+    /** Action row (long-press window): no chevron, delete in red. */
+    public View menuRowAction(Context c,String icon,String title,Runnable click){
+        LinearLayout r=row(c);r.setPadding(dp(c,16),dp(c,7),dp(c,12),dp(c,7));r.setMinimumHeight(dp(c,44));
+        boolean danger=title.contains("删除")||title.contains("清空");
+        if(icon!=null){r.addView(new IconView(c,icon,danger?bad:text,20));
+            Space sp=new Space(c);sp.setLayoutParams(new LinearLayout.LayoutParams(dp(c,14),1));r.addView(sp);}
+        TextView t=tv(c,title,15f,danger?bad:text,false);
+        t.setSingleLine(true);t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));r.addView(t);
+        if(click!=null){r.setOnClickListener(v->click.run());r.setClickable(true);
+            android.util.TypedValue out=new android.util.TypedValue();
+            c.getTheme().resolveAttribute(android.R.attr.selectableItemBackground,out,true);
+            r.setBackgroundResource(out.resourceId);}
+        return r;
+    }
     /** Overflow-menu row: value inline after title like (9000), optional disabled grey. */
     public View menuRowInline(Context c,String icon,String title,String inlineValue,boolean enabled,Runnable click){
         LinearLayout r=row(c);
         r.setPadding(dp(c,16),dp(c,8),dp(c,12),dp(c,8));
         r.setMinimumHeight(dp(c,42));
-        int tc=enabled?text:(dark?0xFF757575:0xFF9AA0A6);
-        if(icon!=null){IconView iv=new IconView(c,icon,enabled?text:(dark?0xFF757575:0xFF9AA0A6),22);r.addView(iv);
+        int tc=enabled?(title.contains("删除")||title.contains("清空")?bad:text):readGrey;
+        if(icon!=null){IconView iv=new IconView(c,icon,enabled?(title.contains("删除")||title.contains("清空")?bad:text):readGrey,20);r.addView(iv);
             Space sp=new Space(c);sp.setLayoutParams(new LinearLayout.LayoutParams(dp(c,14),1));r.addView(sp);}
         TextView t=tv(c,title,15.5f,tc,false);
         t.setSingleLine(true);t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         r.addView(t);
         if(inlineValue!=null&&!inlineValue.isEmpty()){
-            TextView v=tv(c," ("+inlineValue+")",16,accentText,false);
+            TextView v=tv(c," ("+inlineValue+")",16,enabled?accentText:readGrey,false);
             v.setSingleLine(true);v.setEllipsize(android.text.TextUtils.TruncateAt.END);
             v.setMaxWidth(dp(c,220));r.addView(v);
         }
@@ -181,14 +240,19 @@ public final class Ui {
         Button b=new Button(c);b.setText(s);b.setTextSize(14*scale);b.setAllCaps(false);
         b.setTextColor(primary?onAccent:text);
         b.setBackground(round(c,primary?accent:chip,primary?0:line,10));
-        b.setPadding(dp(c,16),dp(c,8),dp(c,16),dp(c,8));
+        b.setPadding(dp(c,16),dp(c,6),dp(c,16),dp(c,6));
         b.setMinHeight(dp(c,40));
+        // Material theme buttons carry 2dp elevation + press animator:
+        // full-app no-shadow rule, kill both (background alone is not enough).
+        b.setElevation(0f);b.setStateListAnimator(null);
         return b;
     }
     public EditText input(Context c,String hint,String value){
         EditText e=new EditText(c);e.setHint(hint);e.setText(value==null?"":value);
         e.setTextSize(14*scale);e.setTextColor(text);e.setHintTextColor(sub);
         e.setBackground(round(c,surface,line,10));
+        e.setHighlightColor(accentSoft);
+        try{GradientDrawable cur=new GradientDrawable();cur.setColor(accentText);cur.setSize(Math.max(2,dp(c,2)),dp(c,18));e.setTextCursorDrawable(cur);}catch(Exception ignored){}
         e.setPadding(dp(c,12),dp(c,9),dp(c,12),dp(c,9));
         return e;
     }

@@ -94,6 +94,7 @@ public final class TunEngine {
         Socket appSide;      // loopback socket we write app data into / read replies from
         volatile boolean closed=false,finSent=false;
         final TreeMap<Long,byte[]> ooo=new TreeMap<>();
+        long oooBytes=0;
         // Downlink flow control + retransmission: the app advertises a
         // receive window in every ACK (no window scaling negotiated, our
         // SYN-ACK carries no options). Flooding past it drops segments at
@@ -148,7 +149,13 @@ public final class TunEngine {
         }
         void close(){
             if(closed)return;closed=true;
-            synchronized(this){notifyAll();}
+            synchronized(this){
+                // Release buffered payloads promptly: pump/uplink
+                // threads may keep this conn reachable for a while.
+                ooo.clear();oooBytes=0;unacked.clear();
+                upQueue.clear();upQueuedBytes.set(0);
+                notifyAll();
+            }
             try{if(appSide!=null)appSide.close();}catch(Exception ignored){}
             tcp.remove(key,this);
         }
@@ -162,7 +169,12 @@ public final class TunEngine {
                 // SYN retransmit (same ISN): resend SYN-ACK, keep connection
                 // SYN-ACK must carry the original ISN (1000), not the
                 // already-advanced serverSeq.
-                synchronized(old){old.serverSeq--;old.sendToApp(SYN|ACK,null);}
+                synchronized(old){
+                    // Resend with the original ISN even if data has
+                    // already advanced serverSeq past it.
+                    long cur=old.serverSeq;old.serverSeq=1000;
+                    old.sendToApp(SYN|ACK,null);old.serverSeq=cur;
+                }
                 return;
             }
             if(old!=null)old.close();
@@ -240,14 +252,26 @@ public final class TunEngine {
                         while(!c.ooo.isEmpty()&&c.ooo.firstKey()<=c.clientSeq){
                             long ok2=c.ooo.firstKey();
                             byte[] b=c.ooo.remove(ok2);
+                            c.oooBytes-=b.length;
                             long dup=c.clientSeq-ok2;
                             if(dup>=b.length)continue;
                             if(dup>0)b=Arrays.copyOfRange(b,(int)dup,b.length);
                             if(!writeApp(c,b))return;
                             c.clientSeq+=b.length;
                         }
-                    }else if(seq>c.clientSeq&&c.ooo.size()<64){
-                        c.ooo.put(seq,data);
+                    }else if(seq>c.clientSeq){
+                        // Bound out-of-order buffering by bytes AND gap:
+                        // 64 segments x ~32KB x 96 conns was ~192MB of
+                        // attacker/app-controlled retention, and a far-
+                        // future seq could never drain. Dropped segments
+                        // are retransmitted by the app; we never ACK
+                        // past the hole.
+                        byte[] prev=c.ooo.get(seq);
+                        long newBytes=c.oooBytes-(prev==null?0:prev.length)+data.length;
+                        if(seq-c.clientSeq<=1024*1024&&newBytes<=1024*1024
+                                &&(prev!=null||c.ooo.size()<64)){
+                            c.ooo.put(seq,data);c.oooBytes=newBytes;
+                        }
                     }
                 }
                 c.sendToApp(ACK,null);
@@ -279,13 +303,18 @@ public final class TunEngine {
                 byte[] data=c.upQueue.poll(1,TimeUnit.SECONDS);
                 if(data==null){if(c.closed)break;continue;}
                 if(data.length==0){try{c.appSide.shutdownOutput();}catch(Exception ignored){}continue;}
+                // Decrement only AFTER the write lands: freeing the
+                // budget before a blocking write let writeApp admit a
+                // second 4MB while the first was still in flight
+                // (~8MB retained per stalled connection).
+                o.write(data);o.flush();
                 long before=c.upQueuedBytes.get();
                 c.upQueuedBytes.addAndGet(-data.length);
-                o.write(data);o.flush();
                 // Window reopen: if queue was near-full (advertised ~0),
                 // proactively ACK so the app resumes without persist timer.
                 if(before>3L*1024*1024&&c.upQueuedBytes.get()<1024*1024){
-                    try{c.sendToApp(ACK,null);}catch(Exception ignored){}
+                    try{synchronized(c){c.sendToApp(ACK,null);}}
+                    catch(Exception ignored){}
                 }
             }
         }catch(Exception e){c.close();}
@@ -407,6 +436,11 @@ public final class TunEngine {
                         if(ff.first.dstPort==53&&payload.length>12){
                             payload=Arrays.copyOf(payload,512);
                             payload[2]|=0x02; // TC
+                            // Zero AN/NS/AR counts: the truncated body
+                            // no longer holds those records, and a
+                            // parser trusting the counts reads garbage
+                            // instead of retrying over TCP.
+                            for(int i=6;i<12;i++)payload[i]=0;
                         }else continue; // cannot fragment; drop oversize
                     }
                     writeTun(Packets.buildUdp(ff.first.dst,ff.first.dstPort,ff.first.src,ff.first.srcPort,payload));
@@ -417,6 +451,13 @@ public final class TunEngine {
         }
         f.last=System.currentTimeMillis();
         InetAddress dst=InetAddress.getByAddress(p.dst);
-        f.sock.send(new DatagramPacket(p.payload,p.payload.length,dst,p.dstPort));
+        try{
+            f.sock.send(new DatagramPacket(p.payload,p.payload.length,dst,p.dstPort));
+        }catch(IOException e){
+            // Flow was reaped (idle) or submit-rejected between lookup
+            // and send: drop it so the next packet recreates the flow
+            // instead of every send throwing into the TUN read loop.
+            f.close();
+        }
     }
 }

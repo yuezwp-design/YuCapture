@@ -130,7 +130,9 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateFactory;
+import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
@@ -214,6 +216,7 @@ public final class MainActivity extends Activity {
     boolean searchOpen = false;
     List<Record> viewRecords = new ArrayList();
     boolean multiMode=false;
+    long blockHitsShown=-1;
     final java.util.Set<Long> multiSelected=new java.util.HashSet<>();
     List<Record> historyRecords = null;
     long historySessionId = 0;
@@ -223,6 +226,8 @@ public final class MainActivity extends Activity {
     String lastRespTab = "响应体";
     boolean bodyHex = false;
     boolean bodyRaw = false;
+    boolean bodySseEvents = false;
+    boolean bodySseChat = false;
     String ruleDraftReqHeaders = "";
     String ruleDraftRespHeaders = "";
     String ruleDraftReqBody = "";
@@ -244,6 +249,7 @@ public final class MainActivity extends Activity {
     boolean favLoading = false;
     int favLoadGen = 0;
     List<Store.ApiItem> apiItemsCache = null;
+    String apiCorruptNoticeSig = "";
     List<String> discoveredPeers = new ArrayList();
     Handler handler = new Handler(Looper.getMainLooper());
     boolean refreshQueued = false;
@@ -288,9 +294,33 @@ public final class MainActivity extends Activity {
     String apiDraftUrl = "https://example.com/";
     String apiDraftHeaders = "";
     String apiDraftBody = "";
+    // vc850: original binary body bytes for the draft, valid only while
+    // apiDraftBody still equals their lossy UTF-8 decode (unedited).
+    byte[] apiDraftBodyBytes = null;
+    /** Raw bytes if still valid for {@code text} (unedited lossy decode
+     *  that cannot round-trip), else null. Any edit/env-expansion/script
+     *  setBody that changes the text invalidates the raw bytes. */
+    static byte[] validRawBody(String text, byte[] raw) {
+        if (raw == null || raw.length == 0 || text == null) return null;
+        if (!text.equals(new String(raw, StandardCharsets.UTF_8))) return null;
+        if (java.util.Arrays.equals(raw, text.getBytes(StandardCharsets.UTF_8)))
+            return null;
+        return raw.clone();
+    }
+    /** Bytes to send for prepared body text: original binary if the
+     *  prepared text is still the unedited decode, else UTF-8 text. */
+    byte[] draftSendBodyBytes(String preparedText) {
+        byte[] raw = validRawBody(preparedText, this.apiDraftBodyBytes);
+        return raw != null ? raw
+                : (preparedText == null ? "" : preparedText)
+                        .getBytes(StandardCharsets.UTF_8);
+    }
     String apiDraftName = "";
+    String apiLastResponse = ""; // vc829: survives renderApi() (save cleared it)
     String apiDraftScript = "";
-    String apiTab = "消息";
+    String apiTab = "参数";
+    Runnable apiHeaderBadgeRefresh = null;
+    EditText apiHeaderInput = null;
     String apiAuthType = "继承";
     String apiAuthVal = "";
     String apiDoc = "";
@@ -302,15 +332,51 @@ public final class MainActivity extends Activity {
     final List<ApiTab> apiTabs = new ArrayList();
     int activeTab = -1;
     boolean tabsLoaded = false;
+    // Batch B D1: the draft belongs to activeTab only once bound by
+    // loadTabToDraft/newApiTab/bundle-restore. A cold-start default
+    // draft is unbound and must never be synced over the persisted
+    // active tab (that overwrote + persisted example.com over it).
+    boolean draftTabBound = false;
+    // Batch B D3: loadTabs blank-cleanup remap, old index -> new
+    // index (-1 = removed), so bundle-restored indices remap too.
+    int[] tabsIndexRemap = null;
     boolean foldTabs = false;
     boolean foldFunc = false;
     boolean foldOther = false;
     String apiDraftParams = null;
     boolean apiParamsDirty = false;
+    // Batch E H1: programmatic setText on the params box (tab switch
+    // refresh) must not mark dirty; only user typing does.
+    boolean apiParamsSuppress = false;
+    // vc856: editor edits persist ~immediately (120ms debounce) so a
+    // foreground force-stop cannot lose URL/参数/headers/body/...;
+    // previously only tab-switch/onSaveInstanceState synced, and the
+    // 参数草稿 was never persisted at all.
+    final Runnable draftPersistRunnable = () -> {
+        try { if (this.draftTabBound) syncDraftToTab(); } catch (Exception ignored) {}
+    };
+    void scheduleDraftPersist() {
+        if (!this.draftTabBound) return;
+        this.handler.removeCallbacks(this.draftPersistRunnable);
+        this.handler.postDelayed(this.draftPersistRunnable, 120L);
+    }
+    void flushDraftPersist() {
+        this.handler.removeCallbacks(this.draftPersistRunnable);
+        try { if (this.draftTabBound) syncDraftToTab(); } catch (Exception ignored) {}
+    }
+    // Batch E H3/H4: provenance of the draft (collection item it was
+    // loaded from / last saved as) + locked auth cipher carried with
+    // the draft. Core ApiItem has no stable id, so identity+updatedAt
+    // of the source item is the update target; without provenance a
+    // save never silently overwrites a same-name/same-URL twin.
+    String apiSrcFolder = "", apiSrcName = "", apiSrcMethod = "", apiSrcUrl = "";
+    long apiSrcUpdatedAt = 0;
+    String apiDraftAuthCipher = "";
     String upstreamHostDraft = null;
     String upstreamPortDraft = null;
     String reverseRulesDraft = null;
     String moduleStateCache = "";
+    boolean moduleChecking = false;
     String conflictCache = "";
     String ruleSearch = "";
     String ruleGroupFilter = "全部";
@@ -333,7 +399,16 @@ public final class MainActivity extends Activity {
     String caInstalledFp = null;
     boolean caInstalledValue = false;
     long caInstalledAt = 0;
+    long settingsBytesAt = 0; long settingsHistBytes = 0; long settingsCacheBytes = 0;
+    final Runnable readSaveRunnable = () -> {
+        if (this.state == null || this.state.store.currentSessionId == 0) return;
+        long sid = this.state.store.currentSessionId;
+        java.util.List<Record> shallow = new ArrayList<>(this.state.store.records);
+        new Thread(this.state.store.asyncSessionSaver(this.state.historyDir, sid, shallow),
+            "yc-read-save").start();
+    };
     final Map<String, Drawable> iconCache = new HashMap();
+    final Map<String, Drawable> appsIconCache = new HashMap<>();
     int selectableBgRes = 0;
     final SimpleDateFormat rowTimeFmt = new SimpleDateFormat("HH:mm:ss:SSS", Locale.ROOT);
     final SimpleDateFormat fullTimeFmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT);
@@ -353,6 +428,7 @@ public final class MainActivity extends Activity {
     boolean rawHex = false;
     boolean rawWrap = true;
     String rawSearch = "";
+    String bodySearch = ""; // vc829: detail-body find highlights matches
     boolean bodyFold = false;
     final Runnable saveSettingsRunnable = new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda212
         @Override // java.lang.Runnable
@@ -373,9 +449,52 @@ public final class MainActivity extends Activity {
     boolean bpDialogShowing = false;
     final ArrayDeque<Rules.Pending> bpQueue = new ArrayDeque<>();
 
+    java.util.Set<String> apiCollectionBakNames() {
+        java.util.Set<String> names = new HashSet<>();
+        try {
+            File[] fs = this.state.historyDir.listFiles();
+            if (fs != null) for (File f : fs)
+                if (f.getName().startsWith("api-collection.bin.bak-"))
+                    names.add(f.getName());
+        } catch (Exception ignored) {}
+        return names;
+    }
+
     List<Store.ApiItem> loadApiItemsCached() {
         if (this.apiItemsCache == null) {
+            File bin = (this.state == null || this.state.historyDir == null)
+                    ? null : new File(this.state.historyDir, "api-collection.bin");
+            long binLen = (bin != null && bin.isFile()) ? bin.length() : -1;
+            long binMod = (bin != null && bin.isFile()) ? bin.lastModified() : 0;
+            java.util.Set<String> bakBefore = bin == null
+                    ? new HashSet<>() : apiCollectionBakNames();
             this.apiItemsCache = this.state.store.loadApiItems(this.state.historyDir);
+            if (this.apiItemsCache.isEmpty() && binLen >= 0) {
+                boolean newBak = false;
+                for (String n : apiCollectionBakNames())
+                    if (!bakBefore.contains(n)) { newBak = true; break; }
+                // Store keeps CORRUPT_FILES package-private in core,
+                // so no direct signal reaches here; backupCorrupt()
+                // dropping a fresh .bak during this load is the
+                // equivalent. Length is only a fallback for a failed
+                // .bak copy: a valid empty save is an
+                // ObjectOutputStream holding just the header ints,
+                // exactly 10 (v1: count) / 14 (v2+: magic+count)
+                // bytes (measured), so any other length returning
+                // empty means the parse failed.
+                if (newBak || (binLen != 10 && binLen != 14)) {
+                    String sig = binLen + ":" + binMod;
+                    if (!sig.equals(this.apiCorruptNoticeSig)) {
+                        this.apiCorruptNoticeSig = sig;
+                        final String msg = newBak
+                            ? "API 集合文件损坏，已按空集合打开（原文件未删除，已另存 .bak 备份）"
+                            : "API 集合文件损坏，已按空集合打开（原文件未删除）";
+                        postAlive(() -> {
+                            if (this.notice != null) showNotice(msg);
+                        });
+                    }
+                }
+            }
         }
         ArrayList arrayList = new ArrayList();
         Iterator<Store.ApiItem> it = this.apiItemsCache.iterator();
@@ -422,6 +541,15 @@ public final class MainActivity extends Activity {
         if (!this.inPip) {
             if (this.page.equals("home")) {
                 renderHome(false);
+                return;
+            }
+            // vc847: block page hit count stayed stale while the page
+            // was open (only re-entering refreshed it). Re-render only
+            // when the count actually changed, so capture traffic does
+            // not churn the page.
+            if (this.page.equals("block")
+                    && this.state.store.settings.blockHits != this.blockHitsShown) {
+                renderBlock();
                 return;
             }
             if (this.page.equals("detail") && this.detail != null && !this.streamPaused) {
@@ -492,6 +620,7 @@ public final class MainActivity extends Activity {
         String url = "https://example.com/";
         String headers = "";
         String body = "";
+        byte[] bodyBytes = null; // vc850 binary body, see Store.ApiItem
         String script = "";
         String folder = "默认集合";
         String authType = "继承";
@@ -504,6 +633,18 @@ public final class MainActivity extends Activity {
         boolean autoSave = true;
         String authValCipher = "";
         boolean saved = false;
+        // Batch E H4: source collection item (identity + updatedAt)
+        // this tab was loaded from / last saved as; "" = none.
+        String srcFolder = "", srcName = "", srcMethod = "", srcUrl = "";
+        long srcUpdatedAt = 0;
+        // vc847: per-tab response (in-memory only, never persisted).
+        // A single global showed the previous request's response in a
+        // freshly created HTTP/WebSocket editor.
+        String lastResponse = "";
+        // vc856: un-applied 参数页签草稿 rides with the tab and is
+        // persisted in tabs.json; null/false = params mirror the URL.
+        String paramsDraft = null;
+        boolean paramsDirty = false;
 
         ApiTab() {
         }
@@ -515,6 +656,7 @@ public final class MainActivity extends Activity {
             apiTab.url = this.url;
             apiTab.headers = this.headers;
             apiTab.body = this.body;
+            apiTab.bodyBytes = this.bodyBytes == null ? null : this.bodyBytes.clone();
             apiTab.script = this.script;
             apiTab.folder = this.folder;
             apiTab.authType = this.authType;
@@ -526,7 +668,15 @@ public final class MainActivity extends Activity {
             apiTab.autoSave = this.autoSave;
             apiTab.proxy = this.proxy;
             apiTab.authValCipher = this.authValCipher;
+            apiTab.lastResponse = this.lastResponse;
+            apiTab.paramsDraft = this.paramsDraft;
+            apiTab.paramsDirty = this.paramsDirty;
             apiTab.saved = false;
+            // A copy / save-as is a new request: it must not update
+            // (overwrite) the source collection item (batch E H4).
+            apiTab.srcFolder = ""; apiTab.srcName = "";
+            apiTab.srcMethod = ""; apiTab.srcUrl = "";
+            apiTab.srcUpdatedAt = 0;
             return apiTab;
         }
     }
@@ -552,6 +702,15 @@ public final class MainActivity extends Activity {
                             apiTab.url = jSONObject2.optString("url", "https://example.com/");
                             apiTab.headers = jSONObject2.optString("headers", "");
                             apiTab.body = jSONObject2.optString("body", "");
+                            String bodyB64 = jSONObject2.optString("bodyB64", "");
+                            if (!bodyB64.isEmpty()) {
+                                try {
+                                    apiTab.bodyBytes = validRawBody(apiTab.body,
+                                            Base64.decode(bodyB64, 2));
+                                } catch (Exception e4) {
+                                    apiTab.bodyBytes = null;
+                                }
+                            }
                             apiTab.script = jSONObject2.optString("script", "");
                             apiTab.folder = jSONObject2.optString("folder", "默认集合");
                             apiTab.saved = jSONObject2.optBoolean("saved", false);
@@ -567,6 +726,14 @@ public final class MainActivity extends Activity {
                             apiTab.useCookie = jSONObject2.optBoolean("useCookie", true);
                             apiTab.autoSave = jSONObject2.optBoolean("autoSave", true);
                             apiTab.proxy = jSONObject2.optString("proxy", "不使用");
+                            apiTab.srcFolder = jSONObject2.optString("srcFolder", "");
+                            apiTab.srcName = jSONObject2.optString("srcName", "");
+                            apiTab.srcMethod = jSONObject2.optString("srcMethod", "");
+                            apiTab.srcUrl = jSONObject2.optString("srcUrl", "");
+                            apiTab.srcUpdatedAt = jSONObject2.optLong("srcUpdatedAt", 0);
+                            apiTab.paramsDirty = jSONObject2.optBoolean("paramsDirty", false);
+                            apiTab.paramsDraft = apiTab.paramsDirty
+                                    ? jSONObject2.optString("paramsDraft", "") : null;
                             this.apiTabs.add(apiTab);
                         } catch (Exception e) {
                         }
@@ -579,21 +746,102 @@ public final class MainActivity extends Activity {
             } catch (Exception e3) {
             }
         }
-        this.apiTabs.removeIf(new Predicate() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda384
-            @Override // java.util.function.Predicate
-            public final boolean test(Object obj) {
-                return MainActivity.lambda$loadTabs$6((MainActivity.ApiTab) obj);
+        // D3: blank-tab cleanup must remap activeTab by deletion
+        // position. removeIf + clamp alone shifted active onto the
+        // next tab whenever a blank tab sat before it, and the next
+        // sync then overwrote that neighbour.
+        int oldActive = this.activeTab;
+        int[] remap = new int[this.apiTabs.size()];
+        int write = 0;
+        for (int read = 0; read < this.apiTabs.size(); read++) {
+            ApiTab tab = this.apiTabs.get(read);
+            if (lambda$loadTabs$6(tab)) {
+                remap[read] = -1;
+            } else {
+                remap[read] = write;
+                this.apiTabs.set(write++, tab);
             }
-        });
-        if (this.apiTabs.isEmpty()) {
+        }
+        while (this.apiTabs.size() > write) {
+            this.apiTabs.remove(this.apiTabs.size() - 1);
+        }
+        this.tabsIndexRemap = remap;
+        if (this.apiTabs.isEmpty() || oldActive < 0) {
             this.activeTab = -1;
-        } else if (this.activeTab >= this.apiTabs.size()) {
+        } else if (oldActive < remap.length && remap[oldActive] >= 0) {
+            this.activeTab = remap[oldActive];
+        } else if (oldActive < remap.length) {
+            // Active tab itself was blank-removed: land on the next
+            // surviving tab (or the last one), never a shifted index.
+            int removedBefore = 0;
+            for (int k = 0; k < oldActive; k++) {
+                if (remap[k] < 0) removedBefore++;
+            }
+            this.activeTab = Math.min(oldActive - removedBefore,
+                    this.apiTabs.size() - 1);
+        } else {
             this.activeTab = this.apiTabs.size() - 1;
         }
     }
 
+    /** Old (pre-cleanup) tab index -> current index, -1 if removed. */
+    int remapTabIndex(int oldIndex) {
+        if (oldIndex < 0) return -1;
+        if (this.tabsIndexRemap != null
+                && oldIndex < this.tabsIndexRemap.length) {
+            return this.tabsIndexRemap[oldIndex];
+        }
+        return oldIndex < this.apiTabs.size() ? oldIndex : -1;
+    }
+
+    /** Draft carries no user content (cold-start default or the
+     *  resetApiDraft preset): safe to replace by loading a tab. */
+    boolean isBlankDraft() {
+        String url = this.apiDraftUrl == null ? "" : this.apiDraftUrl.trim();
+        String headers = this.apiDraftHeaders == null ? "" : this.apiDraftHeaders;
+        return (this.apiDraftName == null || this.apiDraftName.isEmpty())
+                && "GET".equals(this.apiDraftMethod)
+                && (url.isEmpty() || url.equals("https://example.com/")
+                        || url.equals("wss://echo.websocket.org/")
+                        || url.equals("https://") || url.equals("wss://"))
+                && (headers.isEmpty() || headers.startsWith("Accept: */*\nAccept-Encoding:"))
+                && (this.apiDraftBody == null || this.apiDraftBody.isEmpty())
+                && this.apiDraftBodyBytes == null
+                && (this.apiDraftScript == null || this.apiDraftScript.isEmpty())
+                && (this.apiAuthVal == null || this.apiAuthVal.isEmpty())
+                && !this.apiParamsDirty
+                && (this.apiDoc == null || this.apiDoc.isEmpty());
+    }
+
+    /** D2: preserve the current draft in its own tab, then start a
+     *  fresh bound tab for content the caller is about to load into
+     *  the draft (collection open / collection new). Caller fills
+     *  the draft and calls syncDraftToTab() to persist it. */
+    ApiTab startDraftInNewTab() {
+        syncDraftToTab();
+        ApiTab tab = new ApiTab();
+        this.apiTabs.add(tab);
+        this.activeTab = this.apiTabs.size() - 1;
+        this.draftTabBound = true;
+        persistTabs();
+        return tab;
+    }
+
+    /** For in-editor replace actions (import/reset): a bound draft
+     *  is replaced in place; an unbound draft first gets its own
+     *  tab so the replacement cannot overwrite another tab or be
+     *  lost on cold restart. */
+    void ensureDraftBound() {
+        loadTabs();
+        if (this.draftTabBound && this.activeTab >= 0
+                && this.activeTab < this.apiTabs.size()) {
+            return;
+        }
+        startDraftInNewTab();
+    }
+
     static /* synthetic */ boolean lambda$loadTabs$6(ApiTab apiTab) {
-        return !apiTab.saved && (apiTab.name == null || apiTab.name.isEmpty()) && "https://example.com/".equals(apiTab.url) && ((apiTab.headers == null || apiTab.headers.isEmpty()) && ((apiTab.body == null || apiTab.body.isEmpty()) && ((apiTab.script == null || apiTab.script.isEmpty()) && ((apiTab.doc == null || apiTab.doc.isEmpty()) && (apiTab.authVal == null || apiTab.authVal.isEmpty())))));
+        return !apiTab.paramsDirty && !apiTab.saved && (apiTab.name == null || apiTab.name.isEmpty()) && "https://example.com/".equals(apiTab.url) && ((apiTab.headers == null || apiTab.headers.isEmpty()) && ((apiTab.body == null || apiTab.body.isEmpty()) && (apiTab.bodyBytes == null || apiTab.bodyBytes.length == 0) && ((apiTab.script == null || apiTab.script.isEmpty()) && ((apiTab.doc == null || apiTab.doc.isEmpty()) && (apiTab.authVal == null || apiTab.authVal.isEmpty())))));
     }
 
     /* JADX WARN: Removed duplicated region for block: B:17:0x0093  */
@@ -609,7 +857,9 @@ public final class MainActivity extends Activity {
                 org.json.JSONObject j=new org.json.JSONObject();
                 j.put("name",t.name);j.put("method",t.method);j.put("url",t.url);
                 j.put("headers",t.headers);j.put("body",t.body);j.put("script",t.script);
-                j.put("folder",t.folder);j.put("saved",t.saved);j.put("authType",t.authType);String encAuth=t.authVal==null||t.authVal.isEmpty()?(t.authValCipher==null?"":t.authValCipher):(state==null?null:state.encryptSecret(t.authVal));j.put("authVal",encAuth==null?"":encAuth);j.put("doc",t.doc);j.put("protocol",t.protocol);j.put("redirects",t.redirects);j.put("useCookie",t.useCookie);j.put("autoSave",t.autoSave);j.put("proxy",t.proxy);arr.put(j);
+                byte[] rawTabBody=validRawBody(t.body,t.bodyBytes);
+                if(rawTabBody!=null)j.put("bodyB64",Base64.encodeToString(rawTabBody,2));
+                j.put("folder",t.folder);j.put("saved",t.saved);j.put("authType",t.authType);String encAuth=t.authVal==null||t.authVal.isEmpty()?(t.authValCipher==null?"":t.authValCipher):(state==null?null:state.encryptSecret(t.authVal));j.put("authVal",encAuth==null?"":encAuth);j.put("doc",t.doc);j.put("protocol",t.protocol);j.put("redirects",t.redirects);j.put("useCookie",t.useCookie);j.put("autoSave",t.autoSave);j.put("proxy",t.proxy);j.put("srcFolder",t.srcFolder==null?"":t.srcFolder);j.put("srcName",t.srcName==null?"":t.srcName);j.put("srcMethod",t.srcMethod==null?"":t.srcMethod);j.put("srcUrl",t.srcUrl==null?"":t.srcUrl);j.put("srcUpdatedAt",t.srcUpdatedAt);j.put("paramsDirty",t.paramsDirty);j.put("paramsDraft",t.paramsDirty&&t.paramsDraft!=null?t.paramsDraft:"");arr.put(j);
             }
             o.put("tabs",arr);
             java.io.File tmp=new java.io.File(getFilesDir(),"tabs.json.tmp");
@@ -623,11 +873,29 @@ public final class MainActivity extends Activity {
 
     void syncDraftToTab() {
         loadTabs();
+        if (!this.draftTabBound) {
+            // D1 guard: an unbound draft (cold-start default, bundle
+            // draft whose tab was cleaned, post-close/debug draft)
+            // must never be written into whatever activeTab points
+            // at. Blank draft: adopt the active tab instead. Real
+            // content: give it its own tab and fall through to save.
+            if (isBlankDraft()) {
+                if (this.activeTab >= 0
+                        && this.activeTab < this.apiTabs.size()) {
+                    loadTabToDraft(this.apiTabs.get(this.activeTab));
+                }
+                return;
+            }
+            ApiTab preserved = new ApiTab();
+            this.apiTabs.add(preserved);
+            this.activeTab = this.apiTabs.size() - 1;
+            this.draftTabBound = true;
+        }
         if (this.activeTab < 0 || this.activeTab >= this.apiTabs.size()) {
             return;
         }
         ApiTab apiTab = this.apiTabs.get(this.activeTab);
-        if (apiTab.saved && (!apiTab.name.equals(this.apiDraftName) || !apiTab.method.equals(this.apiDraftMethod) || !apiTab.url.equals(this.apiDraftUrl) || !apiTab.headers.equals(this.apiDraftHeaders) || !apiTab.body.equals(this.apiDraftBody) || !apiTab.script.equals(this.apiDraftScript) || !apiTab.authType.equals(this.apiAuthType) || !apiTab.authVal.equals(this.apiAuthVal) || !apiTab.doc.equals(this.apiDoc))) {
+        if (apiTab.saved && (!apiTab.name.equals(this.apiDraftName) || !apiTab.method.equals(this.apiDraftMethod) || !apiTab.url.equals(this.apiDraftUrl) || !apiTab.headers.equals(this.apiDraftHeaders) || !apiTab.body.equals(this.apiDraftBody) || !apiTab.script.equals(this.apiDraftScript) || !apiTab.authType.equals(this.apiAuthType) || !apiTab.authVal.equals(this.apiAuthVal) || !apiTab.doc.equals(this.apiDoc) || apiTab.paramsDirty != this.apiParamsDirty || (this.apiParamsDirty && !(apiTab.paramsDraft == null ? "" : apiTab.paramsDraft).equals(this.apiDraftParams == null ? "" : this.apiDraftParams)))) {
             apiTab.saved = false;
         }
         apiTab.name = this.apiDraftName;
@@ -635,18 +903,33 @@ public final class MainActivity extends Activity {
         apiTab.url = this.apiDraftUrl;
         apiTab.headers = this.apiDraftHeaders;
         apiTab.body = this.apiDraftBody;
+        apiTab.bodyBytes = validRawBody(this.apiDraftBody, this.apiDraftBodyBytes);
         apiTab.script = this.apiDraftScript;
         apiTab.authType = this.apiAuthType;
         apiTab.authVal = this.apiAuthVal;
         if (this.apiAuthVal != null && !this.apiAuthVal.isEmpty()) {
             apiTab.authValCipher = "";
+        } else if (this.apiDraftAuthCipher != null
+                && !this.apiDraftAuthCipher.isEmpty()) {
+            // Batch E H3: locked cipher rides with the draft/tab so
+            // a tab-close save can write it back instead of
+            // destroying it.
+            apiTab.authValCipher = this.apiDraftAuthCipher;
         }
+        apiTab.srcFolder = this.apiSrcFolder;
+        apiTab.srcName = this.apiSrcName;
+        apiTab.srcMethod = this.apiSrcMethod;
+        apiTab.srcUrl = this.apiSrcUrl;
+        apiTab.srcUpdatedAt = this.apiSrcUpdatedAt;
         apiTab.doc = this.apiDoc;
         apiTab.protocol = this.apiProtocol;
         apiTab.redirects = this.apiRedirects;
         apiTab.useCookie = this.apiUseCookie;
         apiTab.autoSave = this.apiAutoSave;
         apiTab.proxy = this.apiProxy;
+        apiTab.lastResponse = this.apiLastResponse;
+        apiTab.paramsDirty = this.apiParamsDirty;
+        apiTab.paramsDraft = this.apiParamsDirty ? this.apiDraftParams : null;
         if (!this.apiFolder.equals("全部")) {
             apiTab.folder = this.apiFolder;
         }
@@ -654,11 +937,13 @@ public final class MainActivity extends Activity {
     }
 
     void loadTabToDraft(ApiTab apiTab) {
+        this.draftTabBound = true;
         this.apiDraftName = apiTab.name;
         this.apiDraftMethod = apiTab.method;
         this.apiDraftUrl = apiTab.url;
         this.apiDraftHeaders = apiTab.headers;
         this.apiDraftBody = apiTab.body;
+        this.apiDraftBodyBytes = validRawBody(apiTab.body, apiTab.bodyBytes);
         this.apiDraftScript = apiTab.script;
         this.apiAuthType = apiTab.authType;
         this.apiAuthVal = apiTab.authVal;
@@ -668,10 +953,18 @@ public final class MainActivity extends Activity {
         this.apiUseCookie = apiTab.useCookie;
         this.apiAutoSave = apiTab.autoSave;
         this.apiProxy = apiTab.proxy == null ? "不使用" : apiTab.proxy;
-        this.apiDraftParams = null;
-        this.apiParamsDirty = false;
+        this.apiParamsDirty = apiTab.paramsDirty;
+        this.apiDraftParams = apiTab.paramsDirty ? apiTab.paramsDraft : null;
+        this.apiSrcFolder = apiTab.srcFolder == null ? "" : apiTab.srcFolder;
+        this.apiSrcName = apiTab.srcName == null ? "" : apiTab.srcName;
+        this.apiSrcMethod = apiTab.srcMethod == null ? "" : apiTab.srcMethod;
+        this.apiSrcUrl = apiTab.srcUrl == null ? "" : apiTab.srcUrl;
+        this.apiSrcUpdatedAt = apiTab.srcUpdatedAt;
+        this.apiDraftAuthCipher = apiTab.authValCipher == null ? "" : apiTab.authValCipher;
         this.apiFolder = apiTab.folder;
-        this.apiWsMode = apiTab.url.startsWith("ws");
+        String tabScheme = apiUrlScheme(apiTab.url);
+        this.apiWsMode = "ws".equals(tabScheme) || "wss".equals(tabScheme);
+        this.apiLastResponse = apiTab.lastResponse == null ? "" : apiTab.lastResponse;
     }
 
     String tabDisplayName(ApiTab apiTab) {
@@ -690,6 +983,7 @@ public final class MainActivity extends Activity {
     }
 
     ApiTab newApiTab() {
+        this.apiTab = "参数";
         syncDraftToTab();
         ApiTab apiTab = new ApiTab();
         this.apiTabs.add(apiTab);
@@ -712,19 +1006,255 @@ public final class MainActivity extends Activity {
         gotoPage("api");
     }
 
+
+    // ---- Batch E helpers (H2/H3/H4/H7-adjacent, M1/M16) ----
+
+    /** Lowercase scheme of an absolute URL with a non-empty
+     *  authority, or null. Case-insensitive (HTTP:// is valid);
+     *  lookalikes (httpx://, wsfoo, http:foo) are rejected.
+     *  Authority is not URI-parsed so underscore/IDN hosts and
+     *  {{env}} placeholders that Sender accepts still pass. */
+    static String apiUrlScheme(String url) {
+        if (url == null) return null;
+        String u = url.trim();
+        int i = u.indexOf("://");
+        if (i <= 0) return null;
+        String scheme = u.substring(0, i);
+        if (!scheme.matches("[A-Za-z][A-Za-z0-9+.-]*")) return null;
+        String rest = u.substring(i + 3);
+        int end = rest.length();
+        for (char sep : new char[]{'/', '?', '#'}) {
+            int k = rest.indexOf(sep);
+            if (k >= 0 && k < end) end = k;
+        }
+        String authority = rest.substring(0, end);
+        if (authority.isEmpty()) return null;
+        for (int k = 0; k < authority.length(); k++) {
+            char ch = authority.charAt(k);
+            if (ch <= ' ' || ch == 0x7f) return null;
+        }
+        return scheme.toLowerCase(Locale.ROOT);
+    }
+
+    static boolean isHttpScheme(String scheme) {
+        return "http".equals(scheme) || "https".equals(scheme);
+    }
+
+    static boolean isWsScheme(String scheme) {
+        return "ws".equals(scheme) || "wss".equals(scheme);
+    }
+
+    /** Same URL with the scheme lowercased (Sender/sendWs and the
+     *  collection store all assume a lowercase scheme). */
+    static String normalizeApiUrlScheme(String url) {
+        String scheme = apiUrlScheme(url);
+        if (scheme == null) return url == null ? "" : url.trim();
+        String u = url.trim();
+        return scheme + u.substring(u.indexOf("://"));
+    }
+
+    /** Headers that must not follow a redirect to another host or
+     *  down from https to http: the standard credential headers
+     *  plus custom API-key/token style names. */
+    static boolean isSensitiveRedirectHeader(String name) {
+        if (name == null) return false;
+        String n = name.trim().toLowerCase(Locale.ROOT);
+        return n.equals("authorization") || n.equals("cookie")
+                || n.equals("proxy-authorization")
+                || n.contains("api-key") || n.contains("apikey")
+                || n.contains("api_key") || n.contains("auth")
+                || n.contains("token") || n.contains("secret")
+                || n.contains("password") || n.contains("passwd")
+                || n.contains("credential") || n.contains("session");
+    }
+
+    /** Method after a redirect hop. 307/308 keep everything;
+     *  303 turns into GET except HEAD stays HEAD; 301/302 turn
+     *  POST into GET (historic browser behaviour), HEAD stays
+     *  HEAD, other methods keep method and body. */
+    static String redirectMethodFor(int status, String method) {
+        String m = method == null ? "GET" : method.toUpperCase(Locale.ROOT);
+        if (status == 307 || status == 308) return m;
+        if (m.equals("HEAD")) return "HEAD";
+        if (status == 303) return "GET";
+        if ((status == 301 || status == 302) && m.equals("POST")) return "GET";
+        return m;
+    }
+
+    /** Host part of a URL authority (userinfo/port stripped,
+     *  IPv6 brackets kept), lowercase; "" when unparseable.
+     *  URI.getHost() is null for underscore hosts, which used to
+     *  NPE inside the redirect loop. */
+    static String redirectHostOf(String url) {
+        if (url == null) return "";
+        int i = url.indexOf("://");
+        if (i < 0) return "";
+        String rest = url.substring(i + 3);
+        int end = rest.length();
+        for (char sep : new char[]{'/', '?', '#'}) {
+            int k = rest.indexOf(sep);
+            if (k >= 0 && k < end) end = k;
+        }
+        String authority = rest.substring(0, end);
+        int at = authority.lastIndexOf('@');
+        if (at >= 0) authority = authority.substring(at + 1);
+        if (authority.startsWith("[")) {
+            int close = authority.indexOf(']');
+            return close > 0 ? authority.substring(0, close + 1)
+                    .toLowerCase(Locale.ROOT) : "";
+        }
+        int colon = authority.lastIndexOf(':');
+        if (colon >= 0) authority = authority.substring(0, colon);
+        return authority.toLowerCase(Locale.ROOT);
+    }
+
+    /** M1: inherited auth = most recently saved eligible item in
+     *  the folder (max updatedAt), as the UI text promises; list
+     *  order only breaks ties. */
+    static Store.ApiItem inheritedAuthItem(List<Store.ApiItem> items,
+            String folder) {
+        Store.ApiItem best = null;
+        if (items == null) return null;
+        for (Store.ApiItem it : items) {
+            if (it == null || it.folder == null
+                    || !it.folder.equals(folder)
+                    || it.authType == null
+                    || it.authType.equals("继承")
+                    || it.authType.equals("无")
+                    || it.authValLocked
+                    || it.authVal == null
+                    || it.authVal.trim().isEmpty()) continue;
+            if (best == null || it.updatedAt > best.updatedAt) best = it;
+        }
+        return best;
+    }
+
+    static boolean sameApiIdentity(Store.ApiItem a, Store.ApiItem b) {
+        return a != null && b != null
+                && eq(a.method, b.method) && eq(a.url, b.url)
+                && eq(a.folder, b.folder) && eq(a.name, b.name);
+    }
+
+    private static boolean eq(String a, String b) {
+        return a == null ? b == null : a.equals(b);
+    }
+
+    /** Full content equality (everything except updatedAt): an
+     *  identical twin may be replaced without losing anything. */
+    static boolean sameApiContent(Store.ApiItem a, Store.ApiItem b) {
+        if (!sameApiIdentity(a, b)) return false;
+        return eq(a.headers, b.headers) && eq(a.body, b.body)
+                && java.util.Arrays.equals(
+                        a.validRawBody(), b.validRawBody())
+                && eq(a.script, b.script)
+                && eq(a.authType, b.authType)
+                && eq(a.authVal, b.authVal)
+                && a.authValLocked == b.authValLocked
+                && eq(a.doc, b.doc) && eq(a.protocol, b.protocol)
+                && eq(a.proxy, b.proxy)
+                && a.redirects == b.redirects
+                && a.useCookie == b.useCookie
+                && a.autoSave == b.autoSave;
+    }
+
+    /**
+     * Batch E H4: merge a saved item into the collection without
+     * silently destroying a different request that happens to
+     * share method+url+folder+name.
+     * Returns 1 = replaced the provenance (source) item,
+     * 2 = replaced a byte-identical twin, 3 = added as a new
+     * entry keeping same-identity twins, 0 = plain add.
+     * A locked auth cipher on the replaced item is preserved
+     * when the incoming auth is empty (batch E H3).
+     */
+    static int mergeApiItemInto(List<Store.ApiItem> list,
+            Store.ApiItem item, String srcFolder, String srcName,
+            String srcMethod, String srcUrl, long srcUpdatedAt) {
+        int replaceAt = -1;
+        int result = 0;
+        boolean hasSrc = srcUpdatedAt != 0 && srcUrl != null
+                && !srcUrl.isEmpty();
+        if (hasSrc) {
+            for (int k = 0; k < list.size(); k++) {
+                Store.ApiItem old = list.get(k);
+                if (old.updatedAt == srcUpdatedAt
+                        && eq(old.folder, srcFolder)
+                        && eq(old.name, srcName)
+                        && eq(old.method, srcMethod)
+                        && eq(old.url, srcUrl)) {
+                    replaceAt = k;
+                    result = 1;
+                    break;
+                }
+            }
+        }
+        if (replaceAt < 0) {
+            for (int k = 0; k < list.size(); k++) {
+                if (sameApiContent(item, list.get(k))) {
+                    replaceAt = k;
+                    result = 2;
+                    break;
+                }
+            }
+        }
+        if (replaceAt >= 0) {
+            Store.ApiItem old = list.get(replaceAt);
+            if ((item.authVal == null || item.authVal.isEmpty())
+                    && old.authValLocked
+                    && old.authVal != null && !old.authVal.isEmpty()) {
+                item.authVal = old.authVal;
+                item.authValLocked = true;
+            }
+            list.remove(replaceAt);
+        } else {
+            for (Store.ApiItem old : list) {
+                if (sameApiIdentity(item, old)) { result = 3; break; }
+            }
+        }
+        list.add(0, item);
+        return result;
+    }
+
+    void clearDraftSource() {
+        this.apiSrcFolder = ""; this.apiSrcName = "";
+        this.apiSrcMethod = ""; this.apiSrcUrl = "";
+        this.apiSrcUpdatedAt = 0;
+        this.apiDraftAuthCipher = "";
+    }
+
+    void rememberDraftSource(Store.ApiItem item) {
+        this.apiSrcFolder = item.folder;
+        this.apiSrcName = item.name;
+        this.apiSrcMethod = item.method;
+        this.apiSrcUrl = item.url;
+        this.apiSrcUpdatedAt = item.updatedAt;
+    }
+
     boolean saveTabToCollection(ApiTab apiTab) {
-        if (apiTab.url == null || !(apiTab.url.startsWith("http") || apiTab.url.startsWith("ws"))) {
+        String tabScheme = apiUrlScheme(apiTab.url);
+        if (!isHttpScheme(tabScheme) && !isWsScheme(tabScheme)) {
             return false;
         }
         List<Store.ApiItem> loadApiItemsCached = loadApiItemsCached();
         final Store.ApiItem apiItem = new Store.ApiItem();
-        apiItem.method = apiTab.url.startsWith("ws") ? "WS" : apiTab.method;
-        apiItem.url = apiTab.url;
+        apiItem.method = isWsScheme(tabScheme) ? "WS" : apiTab.method;
+        apiItem.url = normalizeApiUrlScheme(apiTab.url);
         apiItem.headers = apiTab.headers;
         apiItem.body = apiTab.body;
+        apiItem.bodyBytes = validRawBody(apiTab.body, apiTab.bodyBytes);
         apiItem.script = apiTab.script;
         apiItem.authType = apiTab.authType;
         apiItem.authVal = apiTab.authVal;
+        // Batch E H3: a locked (undecryptable) cipher carried on
+        // the tab is written back verbatim; the old code saved
+        // the empty draft auth and deleted the locked entry,
+        // destroying the cipher the UI promised was preserved.
+        if ((apiItem.authVal == null || apiItem.authVal.isEmpty())
+                && apiTab.authValCipher != null
+                && !apiTab.authValCipher.isEmpty()) {
+            apiItem.authVal = apiTab.authValCipher;
+            apiItem.authValLocked = true;
+        }
         apiItem.doc = apiTab.doc;
         apiItem.protocol = apiTab.protocol;
         apiItem.redirects = apiTab.redirects;
@@ -735,16 +1265,25 @@ public final class MainActivity extends Activity {
         apiItem.name = apiTab.name.isEmpty() ? apiItem.method + " " + apiTab.url : apiTab.name;
         apiItem.folder = (apiTab.folder == null || apiTab.folder.isEmpty()) ? "默认集合" : apiTab.folder;
         ensureApiFolder(apiItem.folder);
-        loadApiItemsCached.removeIf(new Predicate() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda230
-            @Override // java.util.function.Predicate
-            public final boolean test(Object obj) {
-                return MainActivity.lambda$saveTabToCollection$7(apiItem, (Store.ApiItem) obj);
-            }
-        });
-        loadApiItemsCached.add(0, apiItem);
+        // Batch E H4: replace only the tab's source item (or a
+        // byte-identical twin); a different same-name/same-URL
+        // request is kept, never silently overwritten.
+        mergeApiItemInto(loadApiItemsCached, apiItem, apiTab.srcFolder,
+                apiTab.srcName, apiTab.srcMethod, apiTab.srcUrl,
+                apiTab.srcUpdatedAt);
         boolean saveApiItemsCached = saveApiItemsCached(loadApiItemsCached);
         if (saveApiItemsCached) {
             apiTab.saved = true;
+            apiTab.srcFolder = apiItem.folder;
+            apiTab.srcName = apiItem.name;
+            apiTab.srcMethod = apiItem.method;
+            apiTab.srcUrl = apiItem.url;
+            apiTab.srcUpdatedAt = apiItem.updatedAt;
+            if (this.draftTabBound && this.activeTab >= 0
+                    && this.activeTab < this.apiTabs.size()
+                    && this.apiTabs.get(this.activeTab) == apiTab) {
+                rememberDraftSource(apiItem);
+            }
             persistTabs();
         }
         return saveApiItemsCached;
@@ -755,6 +1294,7 @@ public final class MainActivity extends Activity {
     }
 
     void closeApiTab(final int i, boolean z, final Runnable runnable) {
+        syncDraftToTab();
         loadTabs();
         if (i < 0 || i >= this.apiTabs.size()) {
             return;
@@ -824,6 +1364,7 @@ public final class MainActivity extends Activity {
         this.apiTabs.remove(i);
         if (this.apiTabs.isEmpty()) {
             this.activeTab = -1;
+            this.draftTabBound = false;
             resetApiDraft(false);
         } else if (this.activeTab == i) {
             this.activeTab = Math.min(i, this.apiTabs.size() - 1);
@@ -877,6 +1418,7 @@ public final class MainActivity extends Activity {
     }
 
     void tabLongMenu(final int i, final Runnable runnable) {
+        syncDraftToTab();
         TextView textView;
         AlertDialog[] alertDialogArr;
         final ApiTab apiTab = this.apiTabs.get(i);
@@ -932,6 +1474,11 @@ public final class MainActivity extends Activity {
         switch (i) {
             case 0:
                 this.apiTabs.add(i2 + 1, apiTab.copy());
+                // D4: inserting before the active tab shifts it right;
+                // without this the draft next syncs over the neighbour.
+                if (i2 < this.activeTab) {
+                    this.activeTab++;
+                }
                 persistTabs();
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已复制新建标签页");
                 if (runnable != null) {
@@ -944,7 +1491,9 @@ public final class MainActivity extends Activity {
                 record.method = apiTab.method;
                 record.url = apiTab.url;
                 record.reqHeaders = parseHeaders(apiTab.headers);
-                record.reqBody = apiTab.body.getBytes(StandardCharsets.UTF_8);
+                byte[] tabRaw = validRawBody(apiTab.body, apiTab.bodyBytes);
+                record.reqBody = tabRaw != null ? tabRaw
+                        : apiTab.body.getBytes(StandardCharsets.UTF_8);
                 copy("curl", Export.curl(record));
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("cURL 已复制");
                 break;
@@ -1041,6 +1590,7 @@ public final class MainActivity extends Activity {
         switch (i) {
             case 0:
                 this.activeTab = -1;
+                this.draftTabBound = false;
                 persistTabs();
                 this.historyRecords = null;
                 renderHome(true);
@@ -1064,10 +1614,15 @@ public final class MainActivity extends Activity {
             case 3:
                 shareHarRecords(new ArrayList(this.state.store.records), "yucapture.har");
                 break;
-            case 4:
-                this.state.store.saveSession(this.state.historyDir);
-                m574lambda$writeToUri$85$comyuezyucaptureMainActivity("会话已保存到历史记录");
+            case 4: {
+                long sid4 = this.state.store.currentSessionId;
+                java.util.List<Record> shallow4 = new ArrayList<>(this.state.store.records);
+                new Thread(() -> {
+                    this.state.store.asyncSessionSaver(this.state.historyDir, sid4, shallow4).run();
+                    postAlive(() -> m574lambda$writeToUri$85$comyuezyucaptureMainActivity("会话已保存到历史记录"));
+                }, "yc-manual-save").start();
                 break;
+            }
         }
     }
 
@@ -1083,7 +1638,10 @@ public final class MainActivity extends Activity {
     /* renamed from: lambda$debugLongMenu$15$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m35lambda$debugLongMenu$15$comyuezyucaptureMainActivity(Runnable runnable) {
         if (!this.state.store.records.isEmpty()) {
-            this.state.store.saveSession(this.state.historyDir);
+            long sidOld = this.state.store.currentSessionId;
+            java.util.List<Record> shallowOld = new ArrayList<>(this.state.store.records);
+            new Thread(this.state.store.asyncSessionSaver(this.state.historyDir, sidOld, shallowOld),
+                "yc-newsession-save").start();
         }
         this.state.store.currentSessionId = System.currentTimeMillis();
         this.state.store.records.clear();
@@ -1092,6 +1650,14 @@ public final class MainActivity extends Activity {
         if (runnable != null) {
             runnable.run();
         }
+    }
+
+    @Override // android.app.Activity
+    protected void onPause() {
+        super.onPause();
+        // vc856: leaving foreground flushes any pending debounced
+        // draft write synchronously.
+        flushDraftPersist();
     }
 
     @Override // android.app.Activity
@@ -1124,8 +1690,12 @@ public final class MainActivity extends Activity {
         bundle.putString("apiDraftUrl", this.apiDraftUrl);
         bundle.putString("apiDraftHeaders", this.apiDraftHeaders);
         bundle.putString("apiDraftBody", this.apiDraftBody);
+        bundle.putByteArray("apiDraftBodyBytes",
+                validRawBody(this.apiDraftBody, this.apiDraftBodyBytes));
         bundle.putString("apiDraftName", this.apiDraftName);
         bundle.putString("apiDraftScript", this.apiDraftScript);
+        bundle.putString("apiDraftParams", this.apiParamsDirty ? this.apiDraftParams : null);
+        bundle.putBoolean("apiParamsDirty", this.apiParamsDirty);
         bundle.putString("apiFolder", this.apiFolder);
         bundle.putString("ruleSearch", this.ruleSearch);
         bundle.putString("apiAuthType", this.apiAuthType);
@@ -1191,13 +1761,18 @@ public final class MainActivity extends Activity {
             this.apiDraftUrl = bundle.getString("apiDraftUrl", this.apiDraftUrl);
             this.apiDraftHeaders = bundle.getString("apiDraftHeaders", "");
             this.apiDraftBody = bundle.getString("apiDraftBody", "");
+            this.apiDraftBodyBytes = validRawBody(this.apiDraftBody,
+                    bundle.getByteArray("apiDraftBodyBytes"));
             this.apiDraftName = bundle.getString("apiDraftName", "");
             this.apiDraftScript = bundle.getString("apiDraftScript", "");
+            this.apiParamsDirty = bundle.getBoolean("apiParamsDirty", false);
+            this.apiDraftParams = this.apiParamsDirty
+                    ? bundle.getString("apiDraftParams", "") : null;
             this.apiFolder = bundle.getString("apiFolder", "全部");
             this.ruleSearch = bundle.getString("ruleSearch", "");
             this.apiAuthType = bundle.getString("apiAuthType", this.apiAuthType);
             this.apiDoc = bundle.getString("apiDoc", "");
-            this.apiTab = bundle.getString("apiTab", this.apiTab);
+            this.apiTab = normalizeApiTab(bundle.getString("apiTab", this.apiTab));
             this.historySessionId = bundle.getLong("historySessionId", 0L);
             this.favSearch = bundle.getString("favSearch", "");
             this.favFilter = bundle.getString("favFilter", "全部");
@@ -1213,11 +1788,33 @@ public final class MainActivity extends Activity {
             this.restoredActiveTab = bundle.getInt("activeTab", -1);
         }
         this.state = AppState.get(this);
-        if (this.restoredActiveTab >= 0) {
+        if (bundle == null) {
+            // D1 cold start: load the persisted active tab into the
+            // draft now, so opening the drawer can never sync the
+            // default example.com draft over it.
             loadTabs();
-            if (this.restoredActiveTab < this.apiTabs.size()) {
-                this.activeTab = this.restoredActiveTab;
+            if (this.activeTab >= 0 && this.activeTab < this.apiTabs.size()) {
+                loadTabToDraft(this.apiTabs.get(this.activeTab));
+            }
+        } else if (this.restoredActiveTab >= 0) {
+            loadTabs();
+            // D3: bundle index predates blank-tab cleanup; remap it
+            // instead of binding the restored draft to a neighbour.
+            int remapped = remapTabIndex(this.restoredActiveTab);
+            if (remapped >= 0 && remapped < this.apiTabs.size()) {
+                this.activeTab = remapped;
+                this.draftTabBound = true;
                 this.apiAuthVal = this.apiTabs.get(this.activeTab).authVal;
+                ApiTab boundTab = this.apiTabs.get(this.activeTab);
+                this.apiSrcFolder = boundTab.srcFolder == null ? "" : boundTab.srcFolder;
+                this.apiSrcName = boundTab.srcName == null ? "" : boundTab.srcName;
+                this.apiSrcMethod = boundTab.srcMethod == null ? "" : boundTab.srcMethod;
+                this.apiSrcUrl = boundTab.srcUrl == null ? "" : boundTab.srcUrl;
+                this.apiSrcUpdatedAt = boundTab.srcUpdatedAt;
+                this.apiDraftAuthCipher = boundTab.authValCipher == null ? "" : boundTab.authValCipher;
+            } else {
+                this.activeTab = -1;
+                this.draftTabBound = false;
             }
         }
         Ui.scale = this.state.store.settings.displayScale;
@@ -1233,10 +1830,10 @@ public final class MainActivity extends Activity {
         this.root.setBackgroundColor(this.ui.bg);
         this.pageBox = this.ui.col(this);
         this.root.addView(this.pageBox, new FrameLayout.LayoutParams(-1, -1));
-        this.notice = this.ui.tv(this, "", 13.0f, this.ui.dark ? -14606047 : -1, false);
+        this.notice = this.ui.tv(this, "", 13.0f, this.ui.onAccent, false);
         this.notice.setBackground(this.ui.round(this, this.ui.accent, 0, 20.0f));
         this.notice.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 8.0f));
-        this.notice.setMaxLines(2);
+        this.notice.setMaxLines(3);
         this.notice.setEllipsize(TextUtils.TruncateAt.END);
         this.notice.setMaxWidth(Math.min(this.ui.dp(this, 340.0f), getResources().getDisplayMetrics().widthPixels - this.ui.dp(this, 32.0f)));
         this.notice.setVisibility(8);
@@ -1485,10 +2082,30 @@ public final class MainActivity extends Activity {
     @Override // android.app.Activity
     protected void onResume() {
         super.onResume();
+        // vc857: opening the UI used to do nothing for a dead MCP -
+        // if the user left MCP on, unconditionally re-pull the
+        // foreground service + both revival chains (watchdog alarm
+        // and persisted job). start() on a running FGS is harmless
+        // (onStartCommand re-probes and re-arms); a frozen/killed
+        // one gets revived the moment the user opens the app.
+        try {
+            if (this.state != null
+                    && this.state.prefs().getBoolean("mcpOn", false)) {
+                boolean accepted = McpService.start(this);
+                McpBootReceiver.scheduleWatchdog(this);
+                McpDiag.log(this, "ui", "onResume 补拉 MCP accepted="
+                    + accepted + " running=" + this.state.mcpServer.running
+                    + " " + McpDiag.statusSnapshot(this));
+            }
+        } catch (Exception e) {
+            McpDiag.log(this, "ui", "onResume 补拉异常 " + McpDiag.err(e));
+        }
         if (this.page.equals("cert") || this.page.equals("enhance") || this.page.equals("certInstall") || System.currentTimeMillis() - this.caInstalledAt > 60000) {
             this.caInstalledFp = null;
         }
-        if (this.page.equals("cert") || this.page.equals("enhance") || this.page.equals("certInstall")) {
+        if (this.page.equals("cert") || this.page.equals("enhance") || this.page.equals("certInstall") || this.page.equals("settings") || this.page.equals("mcp")) {
+            // mcp included: returning from a system settings page must
+            // re-read the real three-item keep-alive status.
             refreshCurrentPage();
         } else if (this.page.equals("home")) {
             renderHome(true);
@@ -1518,6 +2135,7 @@ public final class MainActivity extends Activity {
     }
 
     void applyBarColors() {
+        getWindow().setBackgroundDrawable(new ColorDrawable(this.ui.bg));
         getWindow().setStatusBarColor(this.ui.bg);
         getWindow().setNavigationBarColor(this.ui.bg);
         getWindow().getDecorView().setSystemUiVisibility(this.ui.dark ? 0 : 8208);
@@ -1528,7 +2146,7 @@ public final class MainActivity extends Activity {
         if (this.notice == null) {
             return;
         }
-        this.notice.setTextColor(this.ui.dark ? -14606047 : -1);
+        this.notice.setTextColor(this.ui.onAccent);
         this.notice.setBackground(this.ui.round(this, this.ui.accent, 0, 20.0f));
     }
 
@@ -1740,7 +2358,7 @@ public final class MainActivity extends Activity {
                 c = 65535;
                 break;
             case 3540562:
-                if (str.equals("star")) {
+                if (str.equals("star") || str.equals("star-fill")) {
                     c = 4;
                     break;
                 }
@@ -2000,32 +2618,22 @@ public final class MainActivity extends Activity {
             })).add(record);
         }
         ArrayList<Map.Entry> arrayList2 = new ArrayList(linkedHashMap.entrySet());
-        arrayList2.sort(new Comparator() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda92
-            @Override // java.util.Comparator
-            public final int compare(Object obj, Object obj2) {
-                int compare;
-                compare = Long.compare(((List) ((Map.Entry) obj2).getValue()).stream().mapToLong(new ToLongFunction() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda275
-                    @Override // java.util.function.ToLongFunction
-                    public final long applyAsLong(Object obj3) {
-                        long j;
-                        j = ((Record) obj3).reqStart;
-                        return j;
-                    }
-                }).max().orElse(0L), ((List) ((Map.Entry) obj).getValue()).stream().mapToLong(new ToLongFunction() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda276
-                    @Override // java.util.function.ToLongFunction
-                    public final long applyAsLong(Object obj3) {
-                        long j;
-                        j = ((Record) obj3).reqStart;
-                        return j;
-                    }
-                }).max().orElse(0L));
-                return compare;
-            }
-        });
+        // Precompute each group's latest reqStart once: the old comparator
+        // re-streamed both whole groups on every comparison
+        // (O(groups log groups * groupSize) per home refresh).
+        final HashMap<String,Long> groupLatest = new HashMap<>();
+        for (Map.Entry e2 : arrayList2) {
+            long mx = 0;
+            for (Record r2 : (List<Record>) e2.getValue()) if (r2.reqStart > mx) mx = r2.reqStart;
+            groupLatest.put((String) e2.getKey(), mx);
+        }
+        arrayList2.sort((a,b) -> Long.compare(
+            groupLatest.getOrDefault((String)b.getKey(),0L),
+            groupLatest.getOrDefault((String)a.getKey(),0L)));
         for (Map.Entry entry : arrayList2) {
             String str = (String) entry.getKey();
             boolean contains = this.collapsedHosts.contains(str);
-            arrayList.add((str.isEmpty() ? "（无域名）" : str) + "  ·  " + ((List) entry.getValue()).size() + " 条  " + (contains ? "▸" : "▾") + "\u0001" + str);
+            arrayList.add((str.isEmpty() ? "（无域名）" : str) + "\u0001" + str + "\u0001" + ((List) entry.getValue()).size() + "\u0001" + (contains ? "1" : "0"));
             if (!contains) {
                 arrayList.addAll((Collection) entry.getValue());
             }
@@ -2045,8 +2653,11 @@ public final class MainActivity extends Activity {
         } else {
             str = (this.historyRecords != null ? "历史视图 · " : "") + "共 " + this.viewRecords.size() + " 项";
         }
+        String portNote = actualPortNote();
+        if (!portNote.isEmpty())
+            str = str.isEmpty() ? portNote : str + " · " + portNote;
         boolean z2 = caInstalled() || RootMode.systemCertInstalled(this.state);
-        String str2 = this.state.capturing + "|" + this.state.store.recordPaused + "|" + this.state.store.settings.decrypt + "|" + z2 + "|" + this.searchOpen + "|" + (this.historyRecords != null) + "|" + this.viewRecords.isEmpty() + "|" + this.state.store.settings.groupByDomain + "|" + this.state.store.settings.swipeDelete + "|" + this.filter.regex + "|" + (this.filter.regexError != null ? this.filter.regexError : "") + "|" + (!this.filter.isEmpty() && this.filter.text.isEmpty());
+        String str2 = this.state.capturing + "|" + this.state.proxy.boundPort + "|" + this.state.store.settings.proxyPort + "|" + this.state.store.recordPaused + "|" + this.state.store.settings.decrypt + "|" + z2 + "|" + this.searchOpen + "|" + (this.historyRecords != null) + "|" + this.viewRecords.isEmpty() + "|" + this.state.store.settings.groupByDomain + "|" + this.state.store.settings.swipeDelete + "|" + this.filter.regex + "|" + (this.filter.regexError != null ? this.filter.regexError : "") + "|" + (!this.filter.isEmpty() && this.filter.text.isEmpty());
         String str3 = this.filter.text + "|" + this.filter.caseSensitive + "|" + this.filter.regex + "|" + this.filter.methods + "|" + this.filter.codeBuckets + "|" + this.filter.types + "|" + this.filter.sessions + "|" + this.filter.protocols + "|" + this.filter.onlyFailed + "|" + this.state.store.settings.sortField + "|" + this.state.store.settings.sortReverse + "|" + (this.historyRecords != null ? this.historySessionId : -1L);
         if (!str3.equals(this.homeListSig)) {
             this.homeListSig = str3;
@@ -2173,7 +2784,7 @@ public final class MainActivity extends Activity {
         }
         if(!this.multiMode)frameLayout.addView(fab());
         this.pageBox.addView(frameLayout);
-        if(this.multiMode)this.pageBox.addView(multiBar());
+        if(this.multiMode){this.pageBox.addView(this.ui.hairline(this));this.pageBox.addView(multiBar());}
     }
     android.view.View multiBar(){
         LinearLayout bar=this.ui.row(this);
@@ -2332,24 +2943,52 @@ public final class MainActivity extends Activity {
             TextView tv = null;
             Object obj = this.val$items.get(i);
             if (obj instanceof String) {
-                if (view instanceof TextView) {
-                    tv = (TextView) view;
-                } else {
-                    tv = MainActivity.this.ui.tv(MainActivity.this, "", 12.0f, MainActivity.this.ui.sub, true);
-                    tv.setBackgroundColor(MainActivity.this.ui.chip);
-                    tv.setPadding(MainActivity.this.ui.dp(MainActivity.this, 16.0f), MainActivity.this.ui.dp(MainActivity.this, 6.0f), MainActivity.this.ui.dp(MainActivity.this, 16.0f), MainActivity.this.ui.dp(MainActivity.this, 6.0f));
-                }
-                String str = (String) obj;
-                final int indexOf = str.indexOf(1);
-                tv.setText(indexOf >= 0 ? str.substring(0, indexOf) : str);
-                tv.setClickable(true);
-                tv.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$1$$ExternalSyntheticLambda0
-                    @Override // android.view.View.OnClickListener
-                    public final void onClick(View view2) {
-                        MainActivity.AnonymousClass1.this.m577lambda$getView$0$comyuezyucaptureMainActivity$1(indexOf, str, view2);
-                    }
+                // 域名分组组头: chevron + 域名(粗) + 条数(右,灰); 点按折叠/展开,
+                // 长按组操作(只看此域名/复制域名/全部折叠/全部展开)。
+                String[] parts = ((String) obj).split("\u0001", -1);
+                final String displayHost = parts.length > 0 ? parts[0] : "";
+                final String host = parts.length > 1 ? parts[1] : displayHost;
+                final String count = parts.length > 2 ? parts[2] : "";
+                final boolean collapsed = parts.length > 3 && "1".equals(parts[3]);
+                MainActivity a = MainActivity.this;
+                LinearLayout head = a.ui.row(a);
+                head.setBackgroundColor(a.ui.chip);
+                head.setPadding(a.ui.dp(a, 12.0f), a.ui.dp(a, 7.0f), a.ui.dp(a, 16.0f), a.ui.dp(a, 7.0f));
+                TextView chev = a.ui.tv(a, collapsed ? "▸" : "▾", 13.0f, a.ui.sub, true);
+                chev.setPadding(0, 0, a.ui.dp(a, 8.0f), 0);
+                head.addView(chev);
+                TextView name = a.ui.tv(a, displayHost, 13.5f, a.ui.text, true);
+                name.setSingleLine(true);
+                name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                name.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
+                head.addView(name);
+                if (!count.isEmpty()) head.addView(a.ui.tv(a, count + " 条", 12.0f, a.ui.sub, false));
+                head.setClickable(true);
+                head.setOnClickListener(v -> {
+                    if (!a.collapsedHosts.remove(host)) a.collapsedHosts.add(host);
+                    a.homeItems.clear();
+                    a.homeItems.addAll(a.buildHomeItems());
+                    if (a.homeAdapter != null) a.homeAdapter.notifyDataSetChanged();
                 });
-                return tv;
+                head.setOnLongClickListener(v -> {
+                    a.anchoredMenu(new String[][]{
+                        {"search", "只看此域名"}, {"copy", "复制域名"},
+                        {"list", "全部折叠"}, {"grid", "全部展开"}},
+                        new Runnable[]{
+                            () -> { a.filter.text = host; a.filter.regex = false; a.searchOpen = true; a.renderHome(true); },
+                            () -> a.copy("域名", host),
+                            () -> { for (Object it : a.homeItems) if (it instanceof String) {
+                                        String[] p = ((String) it).split("\u0001", -1);
+                                        if (p.length > 1) a.collapsedHosts.add(p[1]);
+                                    }
+                                    a.homeItems.clear(); a.homeItems.addAll(a.buildHomeItems());
+                                    if (a.homeAdapter != null) a.homeAdapter.notifyDataSetChanged(); },
+                            () -> { a.collapsedHosts.clear();
+                                    a.homeItems.clear(); a.homeItems.addAll(a.buildHomeItems());
+                                    if (a.homeAdapter != null) a.homeAdapter.notifyDataSetChanged(); }});
+                    return true;
+                });
+                return head;
             }
             if (view == null || !(view.getTag() instanceof Object[])) {
                 view = MainActivity.this.createRecordRowView();
@@ -2382,7 +3021,7 @@ public final class MainActivity extends Activity {
         col.setGravity(17);
         if (this.filter.isEmpty() && this.historyRecords == null) {
             FrameLayout center = new FrameLayout(this);
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(this.ui.dp(this, 56.0f), this.ui.dp(this, 56.0f));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(this.ui.dp(this, 40.0f), this.ui.dp(this, 40.0f));
             clp.gravity = 1; center.setLayoutParams(clp);
             boolean shown = false;
             try {
@@ -2394,8 +3033,8 @@ public final class MainActivity extends Activity {
                     shown = true;
                 }
             } catch (Exception ignored) {}
-            if (!shown) center.addView(new IconView(this, "plus", this.ui.sub, 40.0f),
-                new FrameLayout.LayoutParams(this.ui.dp(this, 40.0f), this.ui.dp(this, 40.0f), 17));
+            if (!shown) center.addView(new IconView(this, "plus", this.ui.sub, 28.0f),
+                new FrameLayout.LayoutParams(this.ui.dp(this, 28.0f), this.ui.dp(this, 28.0f), 17));
             center.setClickable(true);
             center.setContentDescription("选择应用程序");
             center.setOnClickListener(v -> gotoPage("apps"));
@@ -2597,7 +3236,7 @@ public final class MainActivity extends Activity {
         TextView tv = this.ui.tv(this, sb.toString(), 12.5f, this.ui.text, false);
         tv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
         row.addView(tv);
-        TextView tv2 = this.ui.tv(this, "清除", 12.5f, this.ui.accent, true);
+        TextView tv2 = this.ui.tv(this, "清除", 12.5f, this.ui.accentText, true);
         tv2.setPadding(this.ui.dp(this, 8.0f), this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 4.0f));
         tv2.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda335
             @Override // android.view.View.OnClickListener
@@ -2615,17 +3254,34 @@ public final class MainActivity extends Activity {
         renderHome(true);
     }
 
+    // vc829: these maps were rebuilt on every list-row bind.
+    static final HashMap<String, Integer> HIGHLIGHT_COLORS = new HashMap<>();
+    static final HashMap<String, String> TYPE_ALIASES = new HashMap<>();
+    static {
+        HIGHLIGHT_COLORS.put("红色", 870675315);
+        HIGHLIGHT_COLORS.put("黄色", 872404303);
+        HIGHLIGHT_COLORS.put("绿色", 864143236);
+        HIGHLIGHT_COLORS.put("蓝色", 862238198);
+        HIGHLIGHT_COLORS.put("青色", 860737761);
+        HIGHLIGHT_COLORS.put("划线", 1);
+        TYPE_ALIASES.put("图片", "img");
+        TYPE_ALIASES.put("网页", "html");
+        TYPE_ALIASES.put("文本", "text");
+        TYPE_ALIASES.put("文件", "file");
+        TYPE_ALIASES.put("媒体", "media");
+        TYPE_ALIASES.put("链接", "link");
+        TYPE_ALIASES.put("脚本", "JS");
+        TYPE_ALIASES.put("image", "img");
+        TYPE_ALIASES.put("html", "html");
+        TYPE_ALIASES.put("css", "css");
+        TYPE_ALIASES.put("样式", "css");
+    }
+
     int highlightColor(Record record) {
         if (!this.state.store.settings.highlightOn) {
             return 0;
         }
-        HashMap hashMap = new HashMap();
-        hashMap.put("红色", 870675315);
-        hashMap.put("黄色", 872404303);
-        hashMap.put("绿色", 864143236);
-        hashMap.put("蓝色", 862238198);
-        hashMap.put("青色", 860737761);
-        hashMap.put("划线", 1);
+        HashMap hashMap = HIGHLIGHT_COLORS;
         for (Map.Entry<String, String[]> entry : this.state.store.settings.highlight.entrySet()) {
             String[] value = entry.getValue();
             boolean z = !value[0].trim().isEmpty() && containsCsv(value[0], record.method);
@@ -2643,18 +3299,7 @@ public final class MainActivity extends Activity {
     }
 
     boolean containsTypeCsv(String str, String str2) {
-        HashMap hashMap = new HashMap();
-        hashMap.put("图片", "img");
-        hashMap.put("网页", "html");
-        hashMap.put("文本", "text");
-        hashMap.put("文件", "file");
-        hashMap.put("媒体", "media");
-        hashMap.put("链接", "link");
-        hashMap.put("脚本", "JS");
-        hashMap.put("image", "img");
-        hashMap.put("html", "html");
-        hashMap.put("css", "css");
-        hashMap.put("样式", "css");
+        HashMap hashMap = TYPE_ALIASES;
         for (String str3 : str.split("[,，\\s]+")) {
             if (str3.equalsIgnoreCase(str2) || str2.equals(hashMap.get(str3))) {
                 return true;
@@ -2745,6 +3390,7 @@ public final class MainActivity extends Activity {
         int is=ui.dp(this,compact?24:28);
         iconBox.setLayoutParams(new LinearLayout.LayoutParams(is,is));
         // child icon view is reused across binds (see below)
+        String kindOnce=r.typeKind(); // typeKind sniffs body; compute once per bind
         android.graphics.drawable.Drawable appIcon=null;
         if(!r.appId.isEmpty()){
             appIcon=iconCache.get(r.appId);
@@ -2762,7 +3408,7 @@ public final class MainActivity extends Activity {
             iv.setLayoutParams(new FrameLayout.LayoutParams(is,is));
         }else{
             iconBox.setBackground(ui.round(this,ui.chip,0,7));
-            String kind=r.typeKind();
+            String kind=kindOnce;
             String iconName=kind.equals("json")?"json":kind.equals("img")?"img":kind.equals("link")?"link":kind.equals("media")?"play":kind.equals("file")||kind.equals("text")?"file":kind.equals("JS")||kind.equals("css")||kind.equals("xml")||kind.equals("html")||kind.equals("grpc")?"code":"globe";
             IconView iv=iconBox.getChildCount()>0&&iconBox.getChildAt(0) instanceof IconView
                 ?(IconView)iconBox.getChildAt(0):null;
@@ -2771,9 +3417,9 @@ public final class MainActivity extends Activity {
             int ivs=ui.dp(this,compact?13:15);
             iv.setLayoutParams(new FrameLayout.LayoutParams(ivs,ivs,Gravity.CENTER));
         }
-        app.setText((multiMode?(multiSelected.contains(r.id)?"\u2611 ":"\u2610 "):"")+(r.appName.isEmpty()?"未知应用":r.appName)+(r.resent?"  ·  重发":""));
-        app.setTextColor(r.read?ui.readGrey:ui.text);app.setTypeface(android.graphics.Typeface.DEFAULT,r.read?android.graphics.Typeface.NORMAL:android.graphics.Typeface.BOLD);iconBox.setAlpha(r.read?0.4f:1f);
-        time.setTextColor(r.read?ui.readGrey:ui.sub);badge.setTextColor(r.read?ui.readGrey:ui.sub);
+        app.setText((multiMode?(multiSelected.contains(r.id)?"\u2611 ":"\u2610 "):"")+(r.appName.isEmpty()?"未知应用":r.appName)+(r.favorite?"  \u2605":"")+(r.resent?"  ·  重发":""));
+        app.setTextColor(r.read?ui.readGrey:ui.text);app.setTypeface(android.graphics.Typeface.DEFAULT,r.read?android.graphics.Typeface.NORMAL:android.graphics.Typeface.BOLD);iconBox.setAlpha(r.read?0.65f:1f);
+        time.setTextColor(r.read?ui.readGrey:ui.sub);badge.setTextColor(ui.dark?0xFFF0F2F0:0xFF1C2428);
         badge.setText(String.valueOf(r.id));
         time.setText(rowTimeFmt.format(new Date(r.reqStart)));
         url.setText((r.method!=null&&r.method.length()>=2&&r.method.length()<=10?r.method:"TLS")+"  "+r.url);url.setTextColor(r.read?ui.readGrey:ui.text);url.setTypeface(android.graphics.Typeface.DEFAULT,r.read?android.graphics.Typeface.NORMAL:android.graphics.Typeface.BOLD);
@@ -2791,7 +3437,7 @@ public final class MainActivity extends Activity {
         st.setText(status);st.setTextColor(r.read?ui.readGrey:sc);meta.setTextColor(r.read?ui.readGrey:ui.sub);
         meta.setText((r.durationMs()>0?r.durationMs()+"ms · ":"")+Query.humanSize(r.reqRawSize+r.respRawSize));
         TextView typeTag=(TextView)h[10];
-        String kind=r.typeKind();
+        String kind=kindOnce;
         String tag=kind.equals("JS")?"JS":kind.equals("css")?"CSS":kind.equals("json")?"JSON"
             :kind.equals("img")?"PNG":kind.equals("html")?"HTML":kind.equals("xml")?"XML"
             :kind.equals("grpc")?"gRPC":kind.equals("media")?"MEDIA":kind.equals("text")?"TEXT":"";
@@ -2800,7 +3446,7 @@ public final class MainActivity extends Activity {
         int tagColor=kind.equals("JS")?0xFFF2C14E:kind.equals("css")?0xFF4D9FFF
             :kind.equals("json")?0xFF7BC47F:kind.equals("img")?0xFF9C6BFF
             :kind.equals("html")?0xFFFF7A59:ui.sub;
-        typeTag.setTextColor(r.read?ui.readGrey:tagColor);typeTag.setAlpha(r.read?0.55f:1f);
+        typeTag.setTextColor(r.read?ui.readGrey:(ui.dark?tagColor:Ui.darken(tagColor,0.68f)));typeTag.setAlpha(1f);
         typeTag.setBackground(ui.round(this,ui.chip,0,4));
         col.setClickable(true);
         col.setOnClickListener(v->{
@@ -3008,7 +3654,7 @@ public final class MainActivity extends Activity {
         final android.app.AlertDialog[] dlg = new android.app.AlertDialog[1];
         for (int i = 0; i < labels.length; i++) {
             final int idx = map[i];
-            col.addView(this.ui.menuRow(this, icons[i], labels[i], "", () -> { if (dlg[0] != null) dlg[0].dismiss(); m192lambda$recordMenu$49$comyuezyucaptureMainActivity(record, null, idx); }));
+            col.addView(this.ui.menuRowAction(this, icons[i], labels[i], () -> { if (dlg[0] != null) dlg[0].dismiss(); m192lambda$recordMenu$49$comyuezyucaptureMainActivity(record, null, idx); }));
         }
         dlg[0] = dialogBuilder().setView(scrollWrap(col)).create();
         dlg[0].show();
@@ -3034,7 +3680,7 @@ public final class MainActivity extends Activity {
                 editResend(record);
                 break;
             case 1:
-                saveRecordToApi(record);
+                saveRecordToApi(record, true);
                 break;
             case 2:
                 codeGenDialog(record);
@@ -3336,6 +3982,7 @@ public final class MainActivity extends Activity {
     }
 
     void resetApiDraft(boolean z) {
+        this.apiTab = "参数";
         this.apiAuthType = "无";
         this.apiAuthVal = "";
         this.apiDoc = "";
@@ -3348,34 +3995,44 @@ public final class MainActivity extends Activity {
         this.apiDraftName = "";
         this.apiDraftHeaders = "Accept: */*\nAccept-Encoding: gzip, deflate\nAccept-Language: zh-CN,zh;q=0.9\nCache-Control: no-cache\nConnection: keep-alive\nPragma: no-cache\nUser-Agent: YuCapture/0.1.0";
         this.apiDraftBody = "";
+        this.apiDraftBodyBytes = null;
         this.apiDraftScript = "";
         this.apiDraftParams = null;
         this.apiParamsDirty = false;
+        clearDraftSource();
         this.apiDraftUrl = z ? "wss://echo.websocket.org/" : "https://example.com/";
+        this.apiLastResponse = "";
     }
 
-    void saveRecordToApi(Record record) {
-        if (record.url == null || !record.url.startsWith("http")) {
+    void saveRecordToApi(Record record) { saveRecordToApi(record, false); }
+    // vc829: long-press 保存 and 添加到集合 were identical silent
+    // actions. 保存 now asks for a name (prefilled with the auto
+    // name); 添加到集合 stays one-tap.
+    void saveRecordToApi(Record record, boolean askName) {
+        if (!isHttpScheme(apiUrlScheme(record.url))) {
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("该记录没有可重发的 http/https URL，未保存");
             return;
         }
         String str = this.apiFolder.equals("全部") ? "默认集合" : this.apiFolder;
         final Store.ApiItem fromRecord = Store.ApiItem.fromRecord(record, str);
+        if (askName) {
+            inputDialog("保存到集合「" + str + "」", fromRecord.name, name -> {
+                String n = name == null ? "" : name.trim();
+                if (!n.isEmpty()) fromRecord.name = n.length() > 200 ? n.substring(0, 200) : n;
+                saveApiItemNow(fromRecord, str);
+            });
+            return;
+        }
+        saveApiItemNow(fromRecord, str);
+    }
+    void saveApiItemNow(final Store.ApiItem fromRecord, String str) {
         List<Store.ApiItem> loadApiItemsCached = loadApiItemsCached();
-        boolean anyMatch = loadApiItemsCached.stream().anyMatch(new Predicate() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda45
-            @Override // java.util.function.Predicate
-            public final boolean test(Object obj) {
-                return MainActivity.lambda$saveRecordToApi$59(fromRecord, (Store.ApiItem) obj);
-            }
-        });
-        loadApiItemsCached.removeIf(new Predicate() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda46
-            @Override // java.util.function.Predicate
-            public final boolean test(Object obj) {
-                return MainActivity.lambda$saveRecordToApi$60(fromRecord, (Store.ApiItem) obj);
-            }
-        });
-        loadApiItemsCached.add(0, fromRecord);
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(saveApiItemsCached(loadApiItemsCached) ? anyMatch ? "已覆盖同 URL 请求" : "已保存到API集合「" + str + "」" : "保存失败：内容过长或存储异常");
+        // Batch E H4: no provenance for a captured record; only a
+        // byte-identical twin is replaced, a different same-name/
+        // same-URL request is kept alongside.
+        int merged = mergeApiItemInto(loadApiItemsCached, fromRecord,
+                "", "", "", "", 0);
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(saveApiItemsCached(loadApiItemsCached) ? merged == 3 ? "已保存为新条目（同名同 URL 的旧条目已保留）" : merged == 2 ? "已更新集合中相同请求" : "已保存到API集合「" + str + "」" : "保存失败：内容过长或存储异常");
     }
 
     static /* synthetic */ boolean lambda$saveRecordToApi$59(Store.ApiItem apiItem, Store.ApiItem apiItem2) {
@@ -3412,6 +4069,7 @@ public final class MainActivity extends Activity {
         char c;
         this.page = str;
         if (str.equals("rootdev")) { renderRootDev(); return; }
+        if (str.equals("block")) { renderBlock(); return; }
         switch (str.hashCode()) {
             case -1988520114:
                 if (str.equals("historyCache")) {
@@ -3959,11 +4617,10 @@ public final class MainActivity extends Activity {
             }
             if (i == 22) {
                 validateClientP12(bArr, str.toCharArray());
-                writeFileAtomic(new File(getFilesDir(), "ssl-server.p12"), bArr);
                 String encryptSecret = this.state.encryptSecret(str);
-                if (encryptSecret != null) {
-                    this.state.prefs().edit().putString("sslServerPass", encryptSecret).apply();
-                }
+                if (encryptSecret == null) throw new Exception("密码加密保存失败，未导入");
+                writeFileAtomic(new File(getFilesDir(), "ssl-server.p12"), bArr);
+                this.state.prefs().edit().putString("sslServerPass", encryptSecret).apply();
                 this.state.loadSslCerts();
                 postAlive(new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda1
                     @Override // java.lang.Runnable
@@ -3974,11 +4631,10 @@ public final class MainActivity extends Activity {
                 return;
             }
             validateClientP12(bArr, str.toCharArray());
-            writeFileAtomic(new File(getFilesDir(), "ssl-client.p12"), bArr);
             String encryptSecret2 = this.state.encryptSecret(str);
-            if (encryptSecret2 != null) {
-                this.state.prefs().edit().putString("sslClientPass", encryptSecret2).apply();
-            }
+            if (encryptSecret2 == null) throw new Exception("密码加密保存失败，未导入");
+            writeFileAtomic(new File(getFilesDir(), "ssl-client.p12"), bArr);
+            this.state.prefs().edit().putString("sslClientPass", encryptSecret2).apply();
             this.state.loadSslCerts();
             boolean z = this.state.proxy.clientCertP12 != null && Arrays.equals(this.state.proxy.clientCertP12, bArr);
             postAlive(new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda2
@@ -4085,11 +4741,20 @@ public final class MainActivity extends Activity {
     }
 
     /* renamed from: lambda$onActivityResult$76$com-yuez-yucapture-MainActivity, reason: not valid java name */
+    // Import toast carries Rules.lastImportNote (skipped-invalid /
+    // file-type Map Local needing re-pick) instead of dropping it.
+    String rulesImportMsg(int importJson, String failMsg) {
+        String note = this.state.store.rules.lastImportNote;
+        String base = importJson > 0
+            ? "已导入 " + importJson + " 条重写规则（默认禁用，检查后手动启用）" : failMsg;
+        return note == null || note.isEmpty() ? base : base + "；" + note;
+    }
+
     /* synthetic */ void m96lambda$onActivityResult$76$comyuezyucaptureMainActivity(byte[] bArr) {
         int importJson = this.state.store.rules.importJson(new String(bArr, StandardCharsets.UTF_8));
         saveRules();
         renderRules();
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(importJson > 0 ? "已导入 " + importJson + " 条重写规则（默认禁用，检查后手动启用）" : "导入失败：没有有效规则（格式不对或校验未过）");
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(rulesImportMsg(importJson, "导入失败：没有有效规则（格式不对或校验未过）"));
     }
 
     /* renamed from: lambda$onActivityResult$77$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -4172,27 +4837,86 @@ public final class MainActivity extends Activity {
     }
 
     static X509Certificate parseTrustCa(byte[] bArr) throws Exception {
-        Certificate generateCertificate = CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(bArr));
-        if (!(generateCertificate instanceof X509Certificate)) {
+        // Runtime keeps exactly one trust anchor (AppState.loadSslCerts
+        // + Proxy extraTrustCert): a bundle or a leaf cert imported
+        // here would report success yet never verify upstream chains.
+        Collection<? extends Certificate> certs = CertificateFactory
+                .getInstance("X.509")
+                .generateCertificates(new ByteArrayInputStream(bArr));
+        if (certs.size() != 1) {
+            throw new IllegalArgumentException("信任 CA 文件应只含一张 CA 证书，当前 "
+                    + certs.size() + " 张，未导入");
+        }
+        Certificate only = certs.iterator().next();
+        if (!(only instanceof X509Certificate)) {
             throw new IllegalArgumentException("不是有效的 X.509 证书");
         }
-        X509Certificate x509Certificate = (X509Certificate) generateCertificate;
-        x509Certificate.checkValidity();
-        return x509Certificate;
+        X509Certificate cert = (X509Certificate) only;
+        checkCertValidity(cert, "信任 CA");
+        if (cert.getBasicConstraints() < 0) {
+            throw new IllegalArgumentException(
+                    "这不是 CA 证书（basicConstraints 非 CA），不能作上游信任 CA，未导入");
+        }
+        boolean[] keyUsage = cert.getKeyUsage();
+        if (keyUsage != null && (keyUsage.length <= 5 || !keyUsage[5])) {
+            throw new IllegalArgumentException(
+                    "该 CA 证书 keyUsage 不含 keyCertSign，无法验证上游证书链，未导入");
+        }
+        return cert;
+    }
+
+    static void checkCertValidity(X509Certificate cert, String what)
+            throws Exception {
+        try {
+            cert.checkValidity();
+        } catch (CertificateExpiredException e) {
+            throw new IllegalArgumentException(what + "证书已过期（到期 "
+                    + cert.getNotAfter() + "），未导入");
+        } catch (CertificateNotYetValidException e) {
+            throw new IllegalArgumentException(what + "证书尚未生效（生效 "
+                    + cert.getNotBefore() + "），未导入");
+        }
     }
 
     static void validateClientP12(byte[] bArr, char[] cArr) throws Exception {
         Ca.ensureProvider();
         KeyStore keyStore = KeyStore.getInstance("PKCS12", BouncyCastleProvider.PROVIDER_NAME);
         keyStore.load(new ByteArrayInputStream(bArr), cArr);
+        String unusable = null;
         Enumeration<String> aliases = keyStore.aliases();
         while (aliases.hasMoreElements()) {
-            String nextElement = aliases.nextElement();
-            if (keyStore.isKeyEntry(nextElement) && keyStore.getKey(nextElement, cArr) != null && keyStore.getCertificate(nextElement) != null) {
+            String alias = aliases.nextElement();
+            if (!keyStore.isKeyEntry(alias)
+                    || keyStore.getKey(alias, cArr) == null) {
+                continue;
+            }
+            Certificate leaf = keyStore.getCertificate(alias);
+            if (leaf == null) continue;
+            if (!(leaf instanceof X509Certificate)) {
+                unusable = "p12 条目「" + alias + "」不是 X.509 证书，未导入";
+                continue;
+            }
+            try {
+                // Leaf and every chain cert must be in validity now:
+                // an expired p12 used to import "successfully" and
+                // only fail later at TLS handshake time.
+                checkCertValidity((X509Certificate) leaf, "p12");
+                Certificate[] chain = keyStore.getCertificateChain(alias);
+                if (chain != null) {
+                    for (Certificate chainCert : chain) {
+                        if (chainCert instanceof X509Certificate) {
+                            checkCertValidity(
+                                    (X509Certificate) chainCert, "p12 证书链");
+                        }
+                    }
+                }
                 return;
+            } catch (IllegalArgumentException e) {
+                unusable = e.getMessage();
             }
         }
-        throw new IllegalArgumentException("p12 中没有可用的私钥+证书条目");
+        throw new IllegalArgumentException(unusable != null ? unusable
+                : "p12 中没有可用的私钥+证书条目");
     }
 
     static void writeFileAtomic(File file, byte[] bArr) throws IOException {
@@ -4422,12 +5146,13 @@ public final class MainActivity extends Activity {
         final EditText input3 = this.ui.input(this, "请求头（每行 名: 值）", headersText(record.reqHeaders));
         input3.setMinLines(4);
         input3.setGravity(48);
-        final boolean isBinary = isBinary(record.reqBody);
-        final EditText input4 = this.ui.input(this, isBinary ? "请求体为二进制（" + record.reqBody.length + " B），留空保持原样，填写则整体替换" : "请求体", isBinary ? "" : new String(record.reqBody, StandardCharsets.UTF_8));
+        final boolean isBinary = isBinary(record.reqBody)
+            || (record.reqBody != null && record.reqBody.length > 256 * 1024);
+        final EditText input4 = this.ui.input(this, isBinary ? "请求体较大或为二进制（" + (record.reqBody==null?0:record.reqBody.length) + " B），留空保持原样，填写则整体替换" : "请求体", isBinary ? "" : new String(record.reqBody, StandardCharsets.UTF_8));
         input4.setMinLines(3);
         input4.setGravity(48);
         if (isBinary) {
-            col.addView(this.ui.tv(this, "原请求体含二进制字节，文本框留空将原样发送；填写内容会以 UTF-8 整体替换。", 12.0f, this.ui.warnText, false));
+            col.addView(this.ui.tv(this, "原请求体较大或含二进制字节，文本框留空将原样发送；填写内容会以 UTF-8 整体替换。", 12.0f, this.ui.warnText, false));
         }
         col.addView(input);
         col.addView(space(8));
@@ -4492,8 +5217,10 @@ public final class MainActivity extends Activity {
 
     String headersText(List<String[]> list) {
         StringBuilder sb = new StringBuilder();
-        for (String[] strArr : list) {
-            sb.append(strArr[0]).append(": ").append(strArr[1]).append('\n');
+        if (list != null) for (String[] strArr : list) {
+            if (strArr == null || strArr.length == 0) continue;
+            sb.append(strArr[0] == null ? "" : strArr[0]).append(": ")
+              .append(strArr.length > 1 && strArr[1] != null ? strArr[1] : "").append('\n');
         }
         return sb.toString();
     }
@@ -4538,6 +5265,188 @@ public final class MainActivity extends Activity {
             }
         }
         return arrayList;
+    }
+
+    // API composer sub-tabs, Reqable order. Internal key is always
+    // 请求体; only the label flips to 消息 for WebSocket. Old saved
+    // state ("消息", the pre-rename key) migrates to 请求体, unknown
+    // or missing values fall back to the 参数 default.
+    static String normalizeApiTab(String t) {
+        if (t == null) return "参数";
+        if (t.equals("消息") || t.equals("请求体")) return "请求体";
+        if (t.equals("参数") || t.equals("请求头") || t.equals("授权")
+                || t.equals("文档") || t.equals("设置") || t.equals("预设")
+                || t.equals("脚本")) return t;
+        return "参数";
+    }
+
+    boolean apiWsEffective() {
+        String u = this.apiDraftUrl == null ? "" : this.apiDraftUrl.trim().toLowerCase(Locale.ROOT);
+        return this.apiWsMode || u.startsWith("ws://") || u.startsWith("wss://");
+    }
+
+    String apiBodyTabLabel() {
+        return apiWsEffective() ? "消息" : "请求体";
+    }
+
+    // 数据类型 label mirrors the Content-Type actually in the header
+    // box (menu writes it there); hardcoded "Text" lied after picking
+    // JSON/XML/表单 or loading a saved request.
+    String apiBodyTypeLabel() {
+        for (String[] h : parseHeaders(this.apiDraftHeaders == null ? "" : this.apiDraftHeaders)) {
+            if (h[0].equalsIgnoreCase("Content-Type")) {
+                String v = h[1].toLowerCase(Locale.ROOT);
+                if (v.contains("json")) return "JSON";
+                if (v.contains("xml")) return "XML";
+                if (v.contains("x-www-form-urlencoded")) return "表单";
+                if (v.startsWith("text/plain")) return "文本";
+                return h[1];
+            }
+        }
+        return "无";
+    }
+
+    static boolean apiHdrHas(List<String[]> list, String name) {
+        for (String[] h : list) if (h[0].equalsIgnoreCase(name)) return true;
+        return false;
+    }
+
+    static void apiHdrRemove(List<String[]> list, String name) {
+        for (int i = list.size() - 1; i >= 0; i--)
+            if (list.get(i)[0].equalsIgnoreCase(name)) list.remove(i);
+    }
+
+    // Replace every same-name entry with one hidden (non-editable) entry.
+    static void apiHdrPutHidden(List<String[]> list, String name, String value, String origin) {
+        apiHdrRemove(list, name);
+        list.add(new String[]{name, value, origin});
+    }
+
+    // Single source for the 请求头(n) badge and the 已隐藏N项 list:
+    // every header that will actually be sent, as [name, displayValue,
+    // origin]; origin "" = typed in the edit box, otherwise the hidden
+    // injector (自动/授权/Cookie/脚本). Mirrors prepareApiSend +
+    // Sender (HTTP) / sendWs handshake (WS), so the badge total and
+    // the hidden subset can never disagree. Empty HTTP draft = the
+    // Reqable 6 hidden (Host/Content-Length/Connection/Accept-
+    // Encoding/User-Agent/Accept); empty WS draft = 5 handshake items.
+    List<String[]> effectiveApiHeaders() {
+        ArrayList<String[]> out = new ArrayList();
+        boolean ws = apiWsEffective();
+        String url = applyEnvVarsOrRaw(this.apiDraftUrl == null ? "" : this.apiDraftUrl.trim());
+        String body = applyEnvVarsOrRaw(this.apiDraftBody == null ? "" : this.apiDraftBody);
+        // Script setBody wins over the body box (prepareApiSend order).
+        String script = this.apiDraftScript == null ? "" : this.apiDraftScript;
+        for (String line : script.split("\n")) {
+            String t = line.trim();
+            if (t.startsWith("setBody ")) body = applyEnvVarsOrRaw(t.substring(8));
+        }
+        boolean hostSeen = false;
+        for (String[] h : parseHeaders(applyEnvVarsOrRaw(this.apiDraftHeaders == null ? "" : this.apiDraftHeaders))) {
+            String n = h[0].toLowerCase(Locale.ROOT);
+            if (!ws) {
+                // Sender drops framing/hop-by-hop user lines and
+                // duplicate Host; they are visible but never sent,
+                // so they do not count.
+                if (n.equals("content-length") || n.equals("connection") || n.equals("expect")
+                        || n.equals("transfer-encoding") || n.equals("proxy-authorization")
+                        || n.equals("proxy-connection")) continue;
+                if (n.equals("host")) {
+                    if (hostSeen) continue;
+                    hostSeen = true;
+                }
+            }
+            out.add(new String[]{h[0], h[1], ""});
+        }
+        // Script header edits (before auth/cookie, as in prepareApiSend).
+        for (String line : script.split("\n")) {
+            String t = line.trim();
+            if (t.startsWith("setHeader ")) {
+                String kv = applyEnvVarsOrRaw(t.substring(10).trim());
+                int i = kv.indexOf(58);
+                if (i > 0) apiHdrPutHidden(out, kv.substring(0, i).trim(),
+                        maskApiHeaderValue(kv.substring(0, i).trim(), kv.substring(i + 1).trim()), "脚本");
+            } else if (t.startsWith("removeHeader ")) {
+                apiHdrRemove(out, t.substring(13).trim());
+            }
+        }
+        // Auth injection (incl. 继承 lookup), value never shown.
+        String authType = this.apiAuthType, authVal = this.apiAuthVal == null ? "" : this.apiAuthVal;
+        if ("继承".equals(authType) && this.state != null) {
+            if (this.apiItemsCache == null) loadApiItemsCached();
+            // M1: nearest = max updatedAt, same source as send.
+            Store.ApiItem inherited = inheritedAuthItem(
+                    this.apiItemsCache, this.apiFolder);
+            if (inherited != null) {
+                authType = inherited.authType;
+                authVal = inherited.authVal;
+            }
+        }
+        if (!authVal.trim().isEmpty()) {
+            if ("Bearer".equals(authType)) {
+                apiHdrPutHidden(out, "Authorization", "Bearer •••", "授权");
+            } else if ("Basic".equals(authType)) {
+                apiHdrPutHidden(out, "Authorization", "Basic •••", "授权");
+            } else if ("API Key".equals(authType) && authVal.indexOf(58) > 0) {
+                apiHdrPutHidden(out, authVal.substring(0, authVal.indexOf(58)).trim(), "•••", "授权");
+            }
+        }
+        // Cookie Jar injection, value never shown.
+        if (this.apiUseCookie && this.state != null && !apiHdrHas(out, "Cookie")) {
+            try {
+                String ck = CookieJar.parse(this.state.prefs().getString("apiCookieJar", ""))
+                        .headerFor(url, System.currentTimeMillis());
+                if (!ck.isEmpty()) out.add(new String[]{"Cookie", "•••", "Cookie"});
+            } catch (Exception ignored) {
+            }
+        }
+        String authority = "（自动）";
+        try {
+            URI uri = new URI(url);
+            if (uri.getHost() != null && !uri.getHost().isEmpty()) {
+                int port = uri.getPort();
+                boolean tls = url.toLowerCase(Locale.ROOT).startsWith("https:")
+                        || url.toLowerCase(Locale.ROOT).startsWith("wss:");
+                authority = (port > 0 && port != (tls ? 443 : 80))
+                        ? uri.getHost() + ":" + port : uri.getHost();
+            }
+        } catch (Exception ignored) {
+        }
+        if (ws) {
+            // sendWs handshake, always sent ahead of user headers.
+            ArrayList<String[]> hs = new ArrayList();
+            hs.add(new String[]{"Host", authority, "自动"});
+            hs.add(new String[]{"Upgrade", "websocket", "自动"});
+            hs.add(new String[]{"Connection", "Upgrade", "自动"});
+            hs.add(new String[]{"Sec-WebSocket-Key", "（自动）", "自动"});
+            hs.add(new String[]{"Sec-WebSocket-Version", "13", "自动"});
+            hs.addAll(out);
+            return hs;
+        }
+        if (!apiHdrHas(out, "Host")) out.add(0, new String[]{"Host", authority, "自动"});
+        apiHdrPutHidden(out, "Connection", "close", "自动");
+        if (!apiHdrHas(out, "Accept-Encoding"))
+            out.add(new String[]{"Accept-Encoding", "gzip, deflate", "自动"});
+        if (!apiHdrHas(out, "User-Agent"))
+            out.add(new String[]{"User-Agent", "YuCapture/0.1.0", "自动"});
+        if (!apiHdrHas(out, "Accept")) out.add(new String[]{"Accept", "*/*", "自动"});
+        byte[] effRaw = validRawBody(body, this.apiDraftBodyBytes);
+        out.add(new String[]{"Content-Length",
+                String.valueOf(effRaw != null ? effRaw.length
+                        : body.getBytes(StandardCharsets.UTF_8).length), "自动"});
+        return out;
+    }
+
+    static String maskApiHeaderValue(String name, String value) {
+        String n = name.toLowerCase(Locale.ROOT);
+        if (n.equals("authorization") || n.equals("cookie") || n.contains("token")
+                || n.contains("api-key") || n.contains("apikey")) return "•••";
+        return value;
+    }
+
+    void refreshApiHeaderBadges() {
+        Runnable r = this.apiHeaderBadgeRefresh;
+        if (r != null) r.run();
     }
 
     View drawerSection(String str) {
@@ -4743,7 +5652,7 @@ public final class MainActivity extends Activity {
         col2.setBackgroundColor(this.ui.bg);
         col2.setPadding(0, 0, 0, this.ui.dp(this, 88.0f));
         LinearLayout row = this.ui.row(this);
-        row.setBackgroundColor(this.ui.surface);
+        row.setBackgroundColor(this.ui.bg);
         row.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f));
         FrameLayout frameLayout = new FrameLayout(this);
         int dp = this.ui.dp(this, 36.0f);
@@ -4755,7 +5664,7 @@ public final class MainActivity extends Activity {
         col3.addView(this.ui.tv(this, "YuCapture", 19.0f, this.ui.text, true));
         Ui ui = this.ui;
         if (this.state.capturing) {
-            str = (this.state.store.recordPaused ? "已暂停记录 · " : "抓包中 · ") + this.state.mode + " · " + (this.state.proxy.boundPort > 0 ? this.state.proxy.boundPort : this.state.store.settings.proxyPort);
+            str = (this.state.store.recordPaused ? "已暂停记录 · " : "抓包中 · ") + this.state.mode + " · " + proxyPortLabel();
         } else {
             str = "未启动 · 纯本地";
         }
@@ -4829,7 +5738,7 @@ public final class MainActivity extends Activity {
             layoutParams.leftMargin = this.ui.dp(this, 13.0f);
             iconView.setLayoutParams(layoutParams);
             row3.addView(iconView);
-            TextView tv2 = this.ui.tv(this, "调试", 16.0f, z2 ? this.ui.accent : this.ui.sub, false);
+            TextView tv2 = this.ui.tv(this, "调试", 16.0f, z2 ? this.ui.accentText : this.ui.sub, false);
             tv2.setPadding(this.ui.dp(this, 14.0f), 0, 0, 0);
             row3.addView(tv2);
             row3.addView(this.ui.tv(this, "(" + this.state.store.records.size() + ")", 16.0f, this.ui.good, false));
@@ -4952,6 +5861,7 @@ public final class MainActivity extends Activity {
                     MainActivity.this.m133lambda$openDrawer$126$comyuezyucaptureMainActivity(consumer);
                 }
             }));
+            col2.addView(this.ui.menuRow(this, "shield", "屏蔽管理", this.state.store.settings.blockOn ? "已开启" : "", ()->consumer.accept((Runnable)()->gotoPage("block"))));
             col2.addView(this.ui.menuRow(this, "grid", "工具箱", "", ()->consumer.accept((Runnable)()->renderToolbox())));
         }
         col2.addView(drawerSection("其他", this.foldOther, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda256
@@ -4993,8 +5903,8 @@ public final class MainActivity extends Activity {
         FrameLayout frameLayout3 = new FrameLayout(this);
         frameLayout3.setBackground(this.ui.round(this, this.ui.surface, this.ui.line, 14.0f));
         frameLayout3.setContentDescription("编辑请求");
-        frameLayout3.addView(new IconView(this, "pencil-fill", this.ui.text, 38.0f), new FrameLayout.LayoutParams(this.ui.dp(this, 38.0f), this.ui.dp(this, 38.0f), 17));
-        FrameLayout.LayoutParams layoutParams3 = new FrameLayout.LayoutParams(this.ui.dp(this, 56.0f), this.ui.dp(this, 56.0f), 8388693);
+        frameLayout3.addView(new IconView(this, "pencil-fill", this.ui.text, 24.0f), new FrameLayout.LayoutParams(this.ui.dp(this, 24.0f), this.ui.dp(this, 24.0f), 17));
+        FrameLayout.LayoutParams layoutParams3 = new FrameLayout.LayoutParams(this.ui.dp(this, 48.0f), this.ui.dp(this, 48.0f), 8388693);
         layoutParams3.rightMargin = this.ui.dp(this, 19.0f);
         layoutParams3.bottomMargin = this.ui.dp(this, 18.0f);
         frameLayout3.setLayoutParams(layoutParams3);
@@ -5013,7 +5923,7 @@ public final class MainActivity extends Activity {
         Window window = create.getWindow();
         if (window != null) {
             WindowManager.LayoutParams attributes = window.getAttributes();
-            attributes.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.75d);
+            attributes.width = Math.min((int) (getResources().getDisplayMetrics().widthPixels * 0.75d), this.ui.dp(this, 340.0f));
             attributes.height = -1;
             attributes.gravity = 8388611;
             attributes.dimAmount = 0.25f;
@@ -5060,8 +5970,8 @@ public final class MainActivity extends Activity {
     /* synthetic */ void m154lambda$openDrawer$99$comyuezyucaptureMainActivity(Consumer consumer, View view) {
         anchoredMenu(new String[][]{{"globe", "新建HTTP"}, {"link", "新建WebSocket"}, {"copy", "剪贴板导入"}, {"file", "打开文件"}},
             new Runnable[]{
-                () -> consumer.accept((Runnable) () -> { m153lambda$openDrawer$98$comyuezyucaptureMainActivity(); this.apiWsMode = false; resetApiDraft(false); renderApi(); }),
-                () -> consumer.accept((Runnable) () -> { m153lambda$openDrawer$98$comyuezyucaptureMainActivity(); this.apiWsMode = true; resetApiDraft(true); renderApi(); }),
+                () -> consumer.accept((Runnable) () -> { m153lambda$openDrawer$98$comyuezyucaptureMainActivity(); this.apiWsMode = false; resetApiDraft(false); syncDraftToTab(); renderApi(); }),
+                () -> consumer.accept((Runnable) () -> { m153lambda$openDrawer$98$comyuezyucaptureMainActivity(); this.apiWsMode = true; resetApiDraft(true); syncDraftToTab(); renderApi(); }),
                 () -> consumer.accept((Runnable) () -> {
                     m153lambda$openDrawer$98$comyuezyucaptureMainActivity();
                     String clip = "";
@@ -5074,7 +5984,7 @@ public final class MainActivity extends Activity {
                     else if (clip.contains("HTTP/")) m229lambda$renderApi$445$comyuezyucaptureMainActivity(clip);
                     else {
                         java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:https?|wss?)://[^\\s'\"]+").matcher(clip);
-                        if (m.find()) { this.apiDraftUrl = m.group(); this.apiWsMode = this.apiDraftUrl.startsWith("ws"); renderApi(); m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已从剪贴板导入 URL"); }
+                        if (m.find()) { this.apiDraftUrl = m.group(); this.apiWsMode = this.apiDraftUrl.startsWith("ws"); syncDraftToTab(); renderApi(); m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已从剪贴板导入 URL"); }
                         else m574lambda$writeToUri$85$comyuezyucaptureMainActivity("剪贴板里没找到 URL/cURL/报文");
                     }
                 }),
@@ -5119,6 +6029,7 @@ public final class MainActivity extends Activity {
     /* renamed from: lambda$openDrawer$104$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m111lambda$openDrawer$104$comyuezyucaptureMainActivity() {
         this.activeTab = -1;
+        this.draftTabBound = false;
         persistTabs();
         this.historyRecords = null;
         this.historySessionId = 0L;
@@ -5346,7 +6257,7 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$openDrawer$142$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m149lambda$openDrawer$142$comyuezyucaptureMainActivity() {
-        loadTabs();
+        syncDraftToTab();
         if (this.activeTab < 0) {
             newApiTab();
         } else {
@@ -5387,7 +6298,12 @@ public final class MainActivity extends Activity {
         final AlertDialog[] alertDialogArr = new AlertDialog[1];
         for (int i = 0; i < strArr.length; i++) {
             final int cap5176i = i;
-            col.addView(this.ui.menuRowInline(this, strArr[i][0], strArr[i][1], "", true, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda477
+            // Optional 3rd element: inline value; "!" prefix = greyed out
+            // (Reqable disables 筛选/搜索/排序/分享/导出 on empty lists).
+            String inline = strArr[i].length > 2 ? strArr[i][2] : "";
+            boolean enabled = !inline.startsWith("!");
+            if (!enabled) inline = inline.substring(1);
+            col.addView(this.ui.menuRowInline(this, strArr[i][0], strArr[i][1], inline, enabled, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda477
                 @Override // java.lang.Runnable
                 public final void run() {
                     MainActivity.lambda$anchoredMenu$144(alertDialogArr, runnableArr, cap5176i);
@@ -5441,19 +6357,22 @@ public final class MainActivity extends Activity {
         };
         final Store.Settings settings = this.state.store.settings;
         boolean isEmpty = true ^ this.viewRecords.isEmpty();
+        // Reqable empty list: 筛选 stays enabled, 搜索/排序/分享/导出 grey;
+        // 搜索 also stays enabled while a filter is active so it can be cleared.
+        boolean filterActive = !this.filter.isEmpty() || !this.filter.text.isEmpty();
         col.addView(this.ui.menuRowInline(this, "filter", "筛选", "", true, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda350
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m156lambda$openOverflow$147$comyuezyucaptureMainActivity(consumer);
             }
         }));
-        col.addView(this.ui.menuRowInline(this, "search", "搜索", "", isEmpty, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda351
+        col.addView(this.ui.menuRowInline(this, "search", "搜索", "", isEmpty || filterActive, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda351
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m158lambda$openOverflow$149$comyuezyucaptureMainActivity(consumer);
             }
         }));
-        col.addView(this.ui.menuRowInline(this, "sort", "排序", "", true, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda352
+        col.addView(this.ui.menuRowInline(this, "sort", "排序", "", isEmpty, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda352
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m159lambda$openOverflow$150$comyuezyucaptureMainActivity(consumer);
@@ -5471,13 +6390,13 @@ public final class MainActivity extends Activity {
                 MainActivity.this.m161lambda$openOverflow$152$comyuezyucaptureMainActivity(consumer);
             }
         }));
-        col.addView(this.ui.menuRowInline(this, "grid", "预览模式", "", true, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda355
+        col.addView(this.ui.menuRowInline(this, "grid", "预览模式", settings.previewCompact ? "✓" : "", true, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda355
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m163lambda$openOverflow$154$comyuezyucaptureMainActivity(consumer, settings);
             }
         }));
-        col.addView(this.ui.menuRowInline(this, "link", "域名分组", "", true, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda356
+        col.addView(this.ui.menuRowInline(this, "link", "域名分组", settings.groupByDomain ? "✓" : "", true, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda356
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m165lambda$openOverflow$156$comyuezyucaptureMainActivity(consumer, settings);
@@ -5829,6 +6748,7 @@ public final class MainActivity extends Activity {
     /* synthetic */ void m551lambda$shareHarRecords$178$comyuezyucaptureMainActivity(String str, List list, boolean z) {
         try {
             File file = new File(getCacheDir(), "share");
+            com.yuez.yucapture.core.Export.pruneOldFiles(file, 24L*3600*1000, System.currentTimeMillis());
             file.mkdirs();
             final File file2 = new File(file, System.currentTimeMillis() + "-" + str);
             FileOutputStream fileOutputStream = new FileOutputStream(file2);
@@ -5910,16 +6830,14 @@ public final class MainActivity extends Activity {
         TextView tv2 = this.ui.tv(this, "1024-65535，重启抓包生效；端口被占用时自动顺延。", 12.0f, this.ui.sub, false);
         tv2.setPadding(0, this.ui.dp(this, 8.0f), 0, 0);
         col.addView(tv2);
-        dialogBuilder().setTitle("修改端口号").setView(col).setNegativeButton("取消", (DialogInterface.OnClickListener) null).setPositiveButton("确定", new DialogInterface.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda96
-            @Override // android.content.DialogInterface.OnClickListener
-            public final void onClick(DialogInterface dialogInterface, int i) {
-                MainActivity.this.m185lambda$portDialog$179$comyuezyucaptureMainActivity(input, dialogInterface, i);
-            }
-        }).show();
+        final android.app.AlertDialog portDlg = dialogBuilder().setTitle("修改端口号").setView(col).setNegativeButton("取消", (DialogInterface.OnClickListener) null).setPositiveButton("确定", (DialogInterface.OnClickListener) null).show();
+        portDlg.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (m185lambda$portDialog$179$comyuezyucaptureMainActivity(input, portDlg, 0)) portDlg.dismiss();
+        });
     }
 
     /* renamed from: lambda$portDialog$179$com-yuez-yucapture-MainActivity, reason: not valid java name */
-    /* synthetic */ void m185lambda$portDialog$179$comyuezyucaptureMainActivity(EditText editText, DialogInterface dialogInterface, int i) {
+    /* synthetic */ boolean m185lambda$portDialog$179$comyuezyucaptureMainActivity(EditText editText, DialogInterface dialogInterface, int i) {
         try {
             int parseInt = Integer.parseInt(editText.getText().toString().trim());
             if (parseInt < 1024 || parseInt > 65535) {
@@ -5928,11 +6846,11 @@ public final class MainActivity extends Activity {
             this.state.store.settings.proxyPort = parseInt;
             this.state.saveSettings();
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("端口已设为 " + parseInt);
-            if (this.page.equals("settings")) {
-                renderSettings();
-            }
+            refreshCurrentPage();
+            return true;
         } catch (Exception e) {
-            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("端口无效");
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("端口无效，填 1024-65535");
+            return false;
         }
     }
 
@@ -5952,6 +6870,7 @@ public final class MainActivity extends Activity {
         this.state.saveSettings();
         dialogInterface.dismiss();
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity("记录模式：" + this.state.mode + (this.state.capturing ? "（重启抓包生效）" : ""));
+        refreshCurrentPage();
     }
 
     void renderFilter() {
@@ -6011,7 +6930,7 @@ public final class MainActivity extends Activity {
         });
         row2.addView(switchView);
         col.addView(row2);
-        TextView tv = this.ui.tv(this, "重置筛选", 14.5f, this.ui.accent, false);
+        TextView tv = this.ui.tv(this, "重置筛选", 14.5f, this.ui.accentText, false);
         tv.setPadding(0, this.ui.dp(this, 18.0f), 0, this.ui.dp(this, 6.0f));
         tv.setClickable(true);
         tv.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda172
@@ -6047,7 +6966,7 @@ public final class MainActivity extends Activity {
     }
 
     TextView filterTitle(String str) {
-        TextView tv = this.ui.tv(this, str, 15.0f, this.ui.accent, true);
+        TextView tv = this.ui.tv(this, str, 13.0f, this.ui.sub, true);
         tv.setPadding(0, this.ui.dp(this, 16.0f), 0, this.ui.dp(this, 10.0f));
         return tv;
     }
@@ -6055,7 +6974,7 @@ public final class MainActivity extends Activity {
     TextView bigChip(String str, boolean z) {
         Ui ui = this.ui;
         boolean z2 = this.ui.dark;
-        TextView tv = ui.tv(this, str, 14.0f, z ? z2 ? -14606047 : -1 : z2 ? -4342339 : this.ui.sub, z);
+        TextView tv = ui.tv(this, str, 14.0f, z ? this.ui.onAccent : this.ui.sub, z);
         android.graphics.drawable.GradientDrawable gd=new android.graphics.drawable.GradientDrawable();gd.setColor(z?this.ui.accent:0);gd.setCornerRadius(this.ui.dp(this,4.0f));if(!z)gd.setStroke(Math.max(2,this.ui.dp(this,1.0f)),this.ui.line);tv.setBackground(gd);
         tv.setPadding(this.ui.dp(this, 18.0f), this.ui.dp(this, 10.0f), this.ui.dp(this, 18.0f), this.ui.dp(this, 10.0f));
         tv.setGravity(17);
@@ -6219,18 +7138,20 @@ public final class MainActivity extends Activity {
         try {
             if (alertDialog.getWindow() != null) {
                 alertDialog.getWindow().setBackgroundDrawable(this.ui.round(this, this.ui.surface, 0, 8.0f));
+                alertDialog.getWindow().setElevation(0.0f); // no-shadow rule
             }
-            Button button = alertDialog.getButton(-1);
-            if (button != null) {
-                button.setTextColor(this.ui.accent);
-            }
-            Button button2 = alertDialog.getButton(-2);
-            if (button2 != null) {
-                button2.setTextColor(this.ui.accent);
-            }
-            Button button3 = alertDialog.getButton(-3);
-            if (button3 != null) {
-                button3.setTextColor(this.ui.accent);
+            // create() path: buttons do not exist until shown, and the
+            // Material default is teal; restyle once on show.
+            if (alertDialog.getWindow() != null) alertDialog.getWindow().getDecorView().post(() -> styleDialogButtons(alertDialog));
+            styleDialogButtons(alertDialog);
+        } catch (Exception e) {
+        }
+    }
+    void styleDialogButtons(AlertDialog alertDialog) {
+        try {
+            for (int which : new int[]{-1, -2, -3}) {
+                Button b = alertDialog.getButton(which);
+                if (b != null) { b.setTextColor(this.ui.accentText); b.setElevation(0.0f); b.setStateListAnimator(null); }
             }
         } catch (Exception e) {
         }
@@ -6316,7 +7237,11 @@ public final class MainActivity extends Activity {
         if (!record.read) {
             record.read = true;
             if (this.historyRecords == null && this.state.store.currentSessionId != 0) {
-                new Thread(this.state.store.sessionSaver(this.state.historyDir)).start();
+                // Persist read-grey debounced: old code deep-copied the
+                // whole session on the UI thread + rewrote the file on
+                // EVERY first detail open.
+                this.handler.removeCallbacks(this.readSaveRunnable);
+                this.handler.postDelayed(this.readSaveRunnable, 3000L);
             }
             if (record.favorite) {
                 saveFavoriteCached(record);
@@ -6326,8 +7251,10 @@ public final class MainActivity extends Activity {
         this.detailFingerprint = "";
         this.detailResp = false;
         this.detailTab = this.state.store.settings.rawMode ? "原始" : "总览";
-        this.bodyHex = false;
+        // body view mode (整理/Chat/事件/Hex/Raw) persists across records,
+        // matching Reqable; only expansion/search reset per record.
         this.bodyExpanded = false;
+        this.bodySearch = "";
         renderDetail();
     }
 
@@ -6362,7 +7289,7 @@ public final class MainActivity extends Activity {
             }
         }));
         final Record cap6156record2 = record2;
-        linearLayout2.addView(iconBtn(record2.favorite ? "star" : "bookmark", record2.favorite ? this.ui.warn : this.ui.text, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda327
+        linearLayout2.addView(iconBtn(record2.favorite ? "star-fill" : "bookmark", record2.favorite ? this.ui.accent : this.ui.text, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda327
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m342lambda$renderDetail$194$comyuezyucaptureMainActivity(cap6156record2);
@@ -6417,6 +7344,7 @@ public final class MainActivity extends Activity {
         HorizontalScrollView horizontalScrollView = new HorizontalScrollView(this);
         horizontalScrollView.setBackgroundColor(this.ui.bg);
         horizontalScrollView.setHorizontalScrollBarEnabled(false);
+        horizontalScrollView.setHorizontalFadingEdgeEnabled(true);horizontalScrollView.setFadingEdgeLength(this.ui.dp(this, 24.0f));
         LinearLayout row = this.ui.row(this);
         Object obj = "请求体";
         row.setPadding(this.ui.dp(this, 4.0f), this.ui.dp(this, 2.0f), this.ui.dp(this, 4.0f), 0);
@@ -6442,6 +7370,9 @@ public final class MainActivity extends Activity {
             if (str5.equals(str3)) {
                 str = str5 + "(" + cookies(record2).size() + ")";
             }
+            if (str5.equals("响应体") && "SSE".equals(record2.typeKind())) {
+                str = "SSE";
+            }
             boolean equals = str5.equals(this.detailTab);
             LinearLayout col = this.ui.col(this);
             Ui ui = this.ui;
@@ -6461,12 +7392,13 @@ public final class MainActivity extends Activity {
             int i7 = i2;
             Record record3 = record2;
             String str9 = str2;
-            TextView tv = ui.tv(this, str7, 13.5f, equals?this.ui.accentText:i3, equals);
+            // Reqable selected tab: bold primary text + orange underline
+            // (no filled pill).
+            TextView tv = ui.tv(this, str7, 13.5f, equals?this.ui.text:i3, equals);
             tv.setPadding(this.ui.dp(this, 12.0f), this.ui.dp(this, 7.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 7.0f));
-            if(equals)tv.setBackground(this.ui.round(this,this.ui.accentSoft,0,8.0f));
             linearLayout3.addView(tv);
             View view = new View(this);
-            view.setBackgroundColor(0);
+            view.setBackgroundColor(equals?this.ui.accent:0);
             view.setLayoutParams(new LinearLayout.LayoutParams(-1, this.ui.dp(this, 2.0f)));
             linearLayout3.addView(view);
             linearLayout3.setClickable(true);
@@ -6591,7 +7523,7 @@ public final class MainActivity extends Activity {
                 f = 8.0f;
                 record = record4;
                 if (record.reqBodyTruncated) {
-                    col2.addView(this.ui.tv(this, "请求体过大：此处仅保留前 " + Query.humanSize(record.reqBody.length) + "，完整请求体共 " + Query.humanSize(record.reqBodyTotal) + "（已完整转发）", 12.5f, this.ui.accent, false));
+                    col2.addView(this.ui.tv(this, "请求体过大：此处仅保留前 " + Query.humanSize(record.reqBody.length) + "，完整请求体共 " + Query.humanSize(record.reqBodyTotal) + "（已完整转发）", 12.5f, this.ui.accentText, false));
                 }
                 detailBody(col2, record.reqBody, headerOf(record.reqHeaders, "Content-Type"), record.url);
                 break;
@@ -6599,7 +7531,7 @@ public final class MainActivity extends Activity {
                 record = record4;
                 if (record.respBodyTruncated) {
                     f = 8.0f;
-                    col2.addView(this.ui.tv(this, "大 Body 流式转发：此处仅保留前 " + Query.humanSize(record.respBody.length) + "，完整响应共 " + Query.humanSize(record.respBodyTotal) + "（已完整转发给应用）", 12.5f, this.ui.accent, false));
+                    col2.addView(this.ui.tv(this, "大 Body 流式转发：此处仅保留前 " + Query.humanSize(record.respBody.length) + "，完整响应共 " + Query.humanSize(record.respBodyTotal) + "（已完整转发给应用）", 12.5f, this.ui.accentText, false));
                 } else {
                     f = 8.0f;
                 }
@@ -6637,7 +7569,7 @@ public final class MainActivity extends Activity {
         row3.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
         row3.setPadding(0, this.ui.dp(this, f), 0, this.ui.dp(this, f));
         row3.addView(new IconView(this, "chev-up", !this.detailResp ? this.ui.accent : this.ui.sub, 18.0f));
-        row3.addView(this.ui.tv(this, " 请求", 14.5f, !this.detailResp ? this.ui.accent : this.ui.sub, !this.detailResp));
+        row3.addView(this.ui.tv(this, " 请求", 14.5f, !this.detailResp ? this.ui.accentText : this.ui.sub, !this.detailResp));
         row3.setClickable(true);
         row3.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda324
             @Override // android.view.View.OnClickListener
@@ -6650,7 +7582,7 @@ public final class MainActivity extends Activity {
         row4.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
         row4.setPadding(0, this.ui.dp(this, f), 0, this.ui.dp(this, f));
         row4.addView(new IconView(this, "chev", this.detailResp ? this.ui.accent : this.ui.sub, 18.0f));
-        row4.addView(this.ui.tv(this, " 响应", 14.5f, this.detailResp ? this.ui.accent : this.ui.sub, this.detailResp));
+        row4.addView(this.ui.tv(this, " 响应", 14.5f, this.detailResp ? this.ui.accentText : this.ui.sub, this.detailResp));
         if (record.statusCode > 0) {
             if (record.statusCode < 200 || record.statusCode >= 300) {
                 i = record.statusCode >= 400 ? -5036514 : -7705344;
@@ -6673,6 +7605,7 @@ public final class MainActivity extends Activity {
         });
         row2.addView(row3);
         row2.addView(row4);
+        this.pageBox.addView(this.ui.hairline(this)); // vc831 batch1遗留:底栏发丝线
         this.pageBox.addView(row2);
     }
 
@@ -6761,9 +7694,10 @@ public final class MainActivity extends Activity {
     }
 
     String headerOf(List<String[]> list, String str) {
-        for (String[] strArr : list) {
-            if (strArr[0].equalsIgnoreCase(str)) {
-                return strArr[1];
+        if (list != null) for (String[] strArr : list) {
+            if (strArr != null && strArr.length > 1 && strArr[0] != null
+                    && strArr[0].equalsIgnoreCase(str)) {
+                return strArr[1] == null ? "" : strArr[1];
             }
         }
         return "";
@@ -6771,6 +7705,7 @@ public final class MainActivity extends Activity {
 
     List<String[]> queryParams(String str) {
         ArrayList arrayList = new ArrayList();
+        if (str == null) return arrayList;
         int indexOf = str.indexOf(35);
         if (indexOf >= 0) {
             str = str.substring(0, indexOf);
@@ -6778,6 +7713,7 @@ public final class MainActivity extends Activity {
         int indexOf2 = str.indexOf(63);
         if (indexOf2 >= 0) {
             for (String str2 : str.substring(indexOf2 + 1).split("&")) {
+                if (arrayList.size() >= 500) break;
                 if (!str2.isEmpty()) {
                     int indexOf3 = str2.indexOf(61);
                     arrayList.add(new String[]{Export.urlDecode(indexOf3 >= 0 ? str2.substring(0, indexOf3) : str2), Export.urlDecode(indexOf3 >= 0 ? str2.substring(indexOf3 + 1) : "")});
@@ -6789,8 +7725,12 @@ public final class MainActivity extends Activity {
 
     List<String[]> allParams(Record record) {
         List<String[]> queryParams = queryParams(record.url);
-        if (headerOf(record.reqHeaders, "Content-Type").toLowerCase(Locale.ROOT).contains("application/x-www-form-urlencoded") && record.reqBody.length > 0) {
-            for (String str : new String(record.reqBody, StandardCharsets.UTF_8).split("&")) {
+        if (headerOf(record.reqHeaders, "Content-Type").toLowerCase(Locale.ROOT).contains("application/x-www-form-urlencoded") && record.reqBody != null && record.reqBody.length > 0) {
+            // Cap decoded form scan: a multi-MB form body split into
+            // millions of rows froze detail rendering (one view per row).
+            int formCap = Math.min(record.reqBody.length, 262144);
+            for (String str : new String(record.reqBody, 0, formCap, StandardCharsets.UTF_8).split("&")) {
+                if (queryParams.size() >= 500) break;
                 if (!str.isEmpty()) {
                     int indexOf = str.indexOf(61);
                     queryParams.add(new String[]{"(表单) " + Export.urlDecode(indexOf >= 0 ? str.substring(0, indexOf) : str), Export.urlDecode(indexOf >= 0 ? str.substring(indexOf + 1) : "")});
@@ -6802,9 +7742,10 @@ public final class MainActivity extends Activity {
 
     List<String[]> cookies(Record record) {
         ArrayList arrayList = new ArrayList();
-        for (String[] strArr : record.reqHeaders) {
-            if (strArr[0].equalsIgnoreCase("Cookie")) {
+        if (record.reqHeaders != null) for (String[] strArr : record.reqHeaders) {
+            if (strArr != null && strArr.length > 1 && strArr[0] != null && strArr[1] != null && strArr[0].equalsIgnoreCase("Cookie")) {
                 for (String str : strArr[1].split(";")) {
+                    if (arrayList.size() >= 500) break;
                     int indexOf = str.indexOf(61);
                     if (indexOf > 0) {
                         arrayList.add(new String[]{str.substring(0, indexOf).trim(), str.substring(indexOf + 1).trim()});
@@ -6812,8 +7753,9 @@ public final class MainActivity extends Activity {
                 }
             }
         }
-        for (String[] strArr2 : record.respHeaders) {
-            if (strArr2[0].equalsIgnoreCase("Set-Cookie")) {
+        if (record.respHeaders != null) for (String[] strArr2 : record.respHeaders) {
+            if (arrayList.size() >= 500) break;
+            if (strArr2 != null && strArr2.length > 1 && strArr2[0] != null && strArr2[1] != null && strArr2[0].equalsIgnoreCase("Set-Cookie")) {
                 String str2 = strArr2[1];
                 int indexOf2 = str2.indexOf(59);
                 if (indexOf2 >= 0) {
@@ -7351,7 +8293,7 @@ public final class MainActivity extends Activity {
         row.addView(iconBtn("search", this.ui.text, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda306
             @Override // java.lang.Runnable
             public final void run() {
-                MainActivity.this.m56lambda$detailRaw$216$comyuezyucaptureMainActivity(rawText(record, z, true));
+                MainActivity.this.m56lambda$detailRaw$216$comyuezyucaptureMainActivity(record, z);
             }
         }));
         row.addView(iconBtn("wrap", this.rawWrap ? this.ui.accent : this.ui.text, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda307
@@ -7394,13 +8336,15 @@ public final class MainActivity extends Activity {
                 SpannableStringBuilder spannableStringBuilder = new SpannableStringBuilder(monoCode.getText());
                 String lowerCase = spannableStringBuilder.toString().toLowerCase(Locale.ROOT);
                 String lowerCase2 = this.rawSearch.toLowerCase(Locale.ROOT);
-                while (true) {
+                int spans = 0;
+                while (spans < 2000) { // frequent needle: cap spans, not freeze
                     int indexOf = lowerCase.indexOf(lowerCase2, i);
                     if (indexOf < 0) {
                         break;
                     }
                     spannableStringBuilder.setSpan(new BackgroundColorSpan(-7705344), indexOf, lowerCase2.length() + indexOf, 33);
                     i = lowerCase2.length() + indexOf;
+                    spans++;
                 }
                 monoCode.setText(spannableStringBuilder);
             }
@@ -7423,32 +8367,26 @@ public final class MainActivity extends Activity {
     }
 
     /* renamed from: lambda$detailRaw$216$com-yuez-yucapture-MainActivity, reason: not valid java name */
-    /* synthetic */ void m56lambda$detailRaw$216$comyuezyucaptureMainActivity(final String str) {
+    /* synthetic */ void m56lambda$detailRaw$216$comyuezyucaptureMainActivity(final Record record, final boolean z) {
+        // Full-body decode deferred until the search is confirmed:
+        // opening (or cancelling) the dialog must not decode megabytes.
         inputDialog("搜索报文", this.rawSearch, new Consumer() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda621
             @Override // java.util.function.Consumer
             public final void accept(Object obj) {
-                MainActivity.this.m55lambda$detailRaw$215$comyuezyucaptureMainActivity(str, (String) obj);
+                MainActivity.this.m55lambda$detailRaw$215$comyuezyucaptureMainActivity(record, z, (String) obj);
             }
         });
     }
 
     /* renamed from: lambda$detailRaw$215$com-yuez-yucapture-MainActivity, reason: not valid java name */
-    /* synthetic */ void m55lambda$detailRaw$215$comyuezyucaptureMainActivity(String str, String str2) {
+    /* synthetic */ void m55lambda$detailRaw$215$comyuezyucaptureMainActivity(Record record, boolean z, String str2) {
         this.rawSearch = str2.trim();
         renderDetail();
         if (!this.rawSearch.isEmpty()) {
-            int i = 0;
-            int i2 = 0;
-            while (true) {
-                int indexOf = str.toLowerCase(Locale.ROOT).indexOf(this.rawSearch.toLowerCase(Locale.ROOT), i);
-                if (indexOf >= 0) {
-                    i2++;
-                    i = indexOf + this.rawSearch.length();
-                } else {
-                    m574lambda$writeToUri$85$comyuezyucaptureMainActivity("找到 " + i2 + " 处「" + this.rawSearch + "」");
-                    return;
-                }
-            }
+            // countOccurrences lowercases once; the old loop re-lowercased
+            // the whole body per hit (quadratic freeze on large bodies).
+            int i2 = Query.countOccurrences(rawText(record, z, true), this.rawSearch);
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("找到 " + i2 + " 处「" + this.rawSearch + "」");
         }
     }
 
@@ -7480,8 +8418,9 @@ public final class MainActivity extends Activity {
         if (raw == null || raw.isEmpty()) return raw;
         if (raw.length() > 524288) return raw.substring(0, 60000) + "\n\n…（预览截断，完整内容见详情响应体）";
         String ct = "";
-        for (String[] h : record.respHeaders) {
-            if (h[0].equalsIgnoreCase("Content-Type")) ct = h[1].toLowerCase(java.util.Locale.ROOT);
+        if (record.respHeaders != null) for (String[] h : record.respHeaders) {
+            if (h != null && h.length > 1 && h[0] != null && h[1] != null
+                    && h[0].equalsIgnoreCase("Content-Type")) ct = h[1].toLowerCase(java.util.Locale.ROOT);
         }
         String pretty = null;
         if (ct.contains("event-stream")) pretty = Query.sseEvents(raw);
@@ -7499,7 +8438,7 @@ public final class MainActivity extends Activity {
     }
 
     String bodyText(byte[] bArr, String str) {
-        if (bArr.length == 0) {
+        if (bArr == null || bArr.length == 0) {
             return "";
         }
         Charset charset = StandardCharsets.UTF_8;
@@ -7606,7 +8545,9 @@ public final class MainActivity extends Activity {
                     i = i5;
                 } else if (Character.isDigit(group.charAt(0)) || group.startsWith("-")) {
                     i = i3;
-                } else if (str.substring(matcher.end()).startsWith(":") || str.substring(matcher.end()).startsWith(" :")) {
+                } else if (matcher.end() < str.length() && (str.charAt(matcher.end()) == ':'
+                        || (str.charAt(matcher.end()) == ' ' && matcher.end() + 1 < str.length()
+                            && str.charAt(matcher.end() + 1) == ':'))) {
                     i = i7;
                 } else {
                     i = i4;
@@ -7670,18 +8611,26 @@ public final class MainActivity extends Activity {
             linearLayout.addView(monoText(sb.toString()));
             return;
         }
+        int kvShown = 0;
         for (final String[] strArr2 : list) {
+            if (strArr2 == null || strArr2.length == 0) continue;
+            if (++kvShown > 500) {
+                TextView kvMore = this.ui.tv(this, "仅显示前 500 行，共 " + list.size() + " 行（复制可得全文）", 12.5f, this.ui.sub, false);
+                kvMore.setPadding(0, this.ui.dp(this, 10.0f), 0, this.ui.dp(this, 10.0f));
+                linearLayout.addView(kvMore);
+                break;
+            }
             LinearLayout row2 = this.ui.row(this);
             row2.setPadding(this.ui.dp(this, 8.0f), this.ui.dp(this, 7.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 7.0f));
             row2.setBackground(this.ui.round(this, this.ui.surface, this.ui.line, 4.0f));
             LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(-1, -2);
             layoutParams.bottomMargin = this.ui.dp(this, 6.0f);
             row2.setLayoutParams(layoutParams);
-            TextView tv3 = this.ui.tv(this, strArr2[0], 12.5f, this.ui.accent, false);
+            TextView tv3 = this.ui.tv(this, strArr2[0] == null ? "" : strArr2[0], 12.5f, this.ui.accentText, false);
             tv3.setLayoutParams(new LinearLayout.LayoutParams(this.ui.dp(this, getResources().getDisplayMetrics().widthPixels < this.ui.dp(this, 360.0f) ? 88.0f : 128.0f), -2));
             tv3.setTextIsSelectable(true);
             row2.addView(tv3);
-            TextView tv4 = this.ui.tv(this, strArr2[1], 12.5f, this.ui.text, false);
+            TextView tv4 = this.ui.tv(this, strArr2.length > 1 && strArr2[1] != null ? strArr2[1] : "", 12.5f, this.ui.text, false);
             tv4.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
             tv4.setTextIsSelectable(true);
             row2.addView(tv4);
@@ -7780,7 +8729,11 @@ public final class MainActivity extends Activity {
         try {
             String ext = ct.contains("webm") ? ".webm" : ct.contains("mp3") || ct.contains("mpeg") ? ".mp3"
                     : ct.contains("wav") ? ".wav" : ct.contains("ogg") ? ".ogg" : ".mp4";
-            java.io.File f = new java.io.File(getCacheDir(), "yc-media" + ext);
+            // Unique name: a fixed cache file was overwritten under a
+            // still-playing dialog and the captured media stayed in
+            // cache after close.
+            java.io.File f = new java.io.File(getCacheDir(),
+                "yc-media-" + System.nanoTime() + ext);
             try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f)) { fos.write(data); }
             android.widget.VideoView vv = new android.widget.VideoView(this);
             vv.setVideoPath(f.getAbsolutePath());
@@ -7788,12 +8741,124 @@ public final class MainActivity extends Activity {
             mc.setAnchorView(vv);
             vv.setMediaController(mc);
             vv.setLayoutParams(new LinearLayout.LayoutParams(-1, this.ui.dp(this, 260.0f)));
-            new android.app.AlertDialog.Builder(this).setView(vv)
+            dialogBuilder().setView(vv)
                     .setPositiveButton("关闭", (d, w) -> vv.stopPlayback())
-                    .setOnDismissListener(d -> vv.stopPlayback()).show();
+                    .setOnDismissListener(d -> { vv.stopPlayback(); f.delete(); }).show();
             vv.start();
         } catch (Exception e) {
-            android.widget.Toast.makeText(this, "播放失败: " + e.getMessage(), 0).show();
+            showNotice("播放失败: " + e.getMessage());
+        }
+    }
+
+    // SSE Chat bubbles: semantic merge （思考/正文/工具/其他事件各成泡）,
+    // avatar+bubble shape borrowed from Reqable Chat but not its
+    // per-event fragmentation. All left-aligned (response stream has
+    // only the assistant side); thinking expanded by default, same
+    // as 整理. No shadows. Total text capped like 整理 (30K / 400K
+    // expanded) so streaming rebuilds stay bounded.
+    void renderSseChat(LinearLayout parent, SseDigest.Result r) {
+        TextView head = this.ui.tv(this, r.header, 12.5f, this.ui.sub, false);
+        head.setPadding(0, this.ui.dp(this, 8.0f), 0, this.ui.dp(this, 8.0f));
+        head.setTextIsSelectable(true);
+        parent.addView(head);
+        if (r.blocks.isEmpty()) {
+            TextView empty = this.ui.tv(this, "无可显示内容", 13.5f, this.ui.sub, false);
+            empty.setPadding(0, this.ui.dp(this, 4.0f), 0, this.ui.dp(this, 8.0f));
+            parent.addView(empty);
+            return;
+        }
+        // Avatar palette: saturated fills, white letter, >=3:1 each.
+        int[] palette = {0xFFB71C1C, 0xFF1565C0, 0xFF2E7D32, 0xFF6A1B9A,
+            0xFF00838F, 0xFFE65100, 0xFFAD1457, 0xFF4527A0};
+        int cap = this.bodyExpanded ? 400000 : 30000;
+        int used = 0;
+        boolean truncated = false;
+        int bubbleW = Math.min(this.ui.dp(this, 320.0f),
+            getResources().getDisplayMetrics().widthPixels - this.ui.dp(this, 80.0f));
+        for (SseDigest.Block b : r.blocks) {
+            String text = b.text;
+            if (used + text.length() > cap) {
+                int remain = cap - used;
+                if (remain <= 0) { truncated = true; break; }
+                text = text.substring(0, remain) + "…";
+                truncated = true;
+            }
+            used += text.length();
+            LinearLayout row = this.ui.row(this);
+            row.setGravity(Gravity.TOP);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+            rowLp.bottomMargin = this.ui.dp(this, 8.0f);
+            row.setLayoutParams(rowLp);
+            // Avatar disc + letter
+            String letter; int discBg; int discFg = 0xFFFFFFFF;
+            if (b.kind == SseDigest.Block.THINKING) {
+                letter = "思"; discBg = this.ui.chip; discFg = this.ui.sub;
+            } else if (b.kind == SseDigest.Block.CONTENT) {
+                letter = "正"; discBg = this.ui.accent; discFg = this.ui.onAccent;
+            } else if (b.kind == SseDigest.Block.TOOL) {
+                letter = b.title.startsWith("(") ? "工"
+                    : b.title.substring(0, 1).toUpperCase(Locale.ROOT);
+                discBg = palette[Math.abs(b.title.hashCode()) % palette.length];
+            } else {
+                letter = "message".equals(b.title) ? "D"
+                    : b.title.substring(0, 1).toUpperCase(Locale.ROOT);
+                discBg = palette[Math.abs(b.title.hashCode()) % palette.length];
+            }
+            TextView disc = this.ui.tv(this, letter, 13.0f, discFg, true);
+            disc.setGravity(Gravity.CENTER);
+            GradientDrawable discG = new GradientDrawable();
+            discG.setShape(GradientDrawable.OVAL);
+            discG.setColor(discBg);
+            disc.setBackground(discG);
+            disc.setLayoutParams(new LinearLayout.LayoutParams(
+                this.ui.dp(this, 28.0f), this.ui.dp(this, 28.0f)));
+            row.addView(disc);
+            Space sp = new Space(this);
+            sp.setLayoutParams(new LinearLayout.LayoutParams(this.ui.dp(this, 8.0f), 1));
+            row.addView(sp);
+            // Bubble
+            LinearLayout bubble = this.ui.col(this);
+            int fill = b.kind == SseDigest.Block.THINKING ? this.ui.chip : this.ui.surface;
+            bubble.setBackground(this.ui.round(this, fill, this.ui.line, 12.0f));
+            bubble.setPadding(this.ui.dp(this, 12.0f), this.ui.dp(this, 10.0f),
+                this.ui.dp(this, 12.0f), this.ui.dp(this, 10.0f));
+            bubble.setLayoutParams(new LinearLayout.LayoutParams(bubbleW, -2));
+            TextView title = this.ui.tv(this, b.title, 12.5f, this.ui.sub, true);
+            if (b.kind == SseDigest.Block.TOOL)
+                title.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+            bubble.addView(title);
+            if (!text.isEmpty()) {
+                TextView body;
+                if (b.kind == SseDigest.Block.THINKING) {
+                    body = this.ui.tv(this, text, 14.0f, this.ui.sub, false);
+                    body.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.ITALIC));
+                    body.setLineSpacing(0.0f, 1.25f);
+                    body.setTextIsSelectable(true);
+                } else if (b.kind == SseDigest.Block.CONTENT) {
+                    body = this.ui.tv(this, text, 14.5f, this.ui.text, false);
+                    body.setLineSpacing(0.0f, 1.25f);
+                    body.setTextIsSelectable(true);
+                } else if (b.kind == SseDigest.Block.TOOL) {
+                    body = monoJson(text);
+                } else if (text.startsWith("{") || text.startsWith("[")) {
+                    String pretty = Query.prettyJson(text);
+                    body = monoJson(pretty != null ? pretty : text);
+                } else {
+                    body = this.ui.tv(this, text, 13.5f, this.ui.text, false);
+                    body.setTextIsSelectable(true);
+                }
+                body.setPadding(0, this.ui.dp(this, 4.0f), 0, 0);
+                bubble.addView(highlightBodySearch(body));
+            }
+            row.addView(bubble);
+            parent.addView(row);
+            if (truncated) break;
+        }
+        if (truncated) {
+            TextView note = this.ui.tv(this, "…（过长已截断，点上方「展开全部」）",
+                12.5f, this.ui.sub, false);
+            note.setPadding(0, this.ui.dp(this, 2.0f), 0, this.ui.dp(this, 8.0f));
+            parent.addView(note);
         }
     }
 
@@ -7925,14 +8990,36 @@ public final class MainActivity extends Activity {
         }
         String sniffed = this.detail.typeKind();
         if (("JS".equals(str12) || "CSS".equals(str12)) && ("json".equals(sniffed) || "html".equals(sniffed) || "xml".equals(sniffed))) str12 = sniffed.toUpperCase(java.util.Locale.ROOT);
-        TextView chipView = this.ui.chipView(this, str12, !this.bodyHex && !this.bodyRaw);
-        chipView.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda62
-            @Override // android.view.View.OnClickListener
-            public final void onClick(View view) {
-                MainActivity.this.m37lambda$detailBody$228$comyuezyucaptureMainActivity(view);
-            }
+        // SSE 整理: merged readable digest (思考/正文/工具调用) is the
+        // default view; 事件 keeps the per-event list, Raw the bytes.
+        final String sseDigest = (lowerCase.contains("event-stream") && !isBinary)
+            ? SseDigest.digest(bodyText) : null;
+        // Chat bubbles need the structured merge. digest()+blocks()
+        // each run analyze() on the same body (double parse): bodies
+        // here are capped (head-only past 512K unexpanded) and AI
+        // streams are KBs, so this stays cheap; if a huge body ever
+        // janks, switch to a single blocks()+format() call.
+        final SseDigest.Result sseBlocks = sseDigest != null ? SseDigest.blocks(bodyText) : null;
+        final boolean sseChatMode = sseBlocks != null && this.bodySseChat && !this.bodyHex && !this.bodyRaw;
+        final boolean sseDigestMode = sseDigest != null && !this.bodyHex && !this.bodyRaw && !this.bodySseEvents && !this.bodySseChat;
+        TextView chipView = this.ui.chipView(this, sseDigest != null ? "整理" : str12,
+            sseDigest != null ? sseDigestMode : (!this.bodyHex && !this.bodyRaw));
+        chipView.setOnClickListener(view -> {
+            this.bodyHex = false; this.bodyRaw = false; this.bodySseEvents = false; this.bodySseChat = false; renderDetail();
         });
         row.addView(chipView);
+        if (sseDigest != null) {
+            TextView chipChat = this.ui.chipView(this, "Chat", sseChatMode);
+            chipChat.setOnClickListener(view -> {
+                this.bodySseChat = true; this.bodySseEvents = false; this.bodyHex = false; this.bodyRaw = false; renderDetail();
+            });
+            row.addView(chipChat);
+            TextView chipEvents = this.ui.chipView(this, "事件", this.bodySseEvents && !this.bodyHex && !this.bodyRaw);
+            chipEvents.setOnClickListener(view -> {
+                this.bodySseEvents = true; this.bodySseChat = false; this.bodyHex = false; this.bodyRaw = false; renderDetail();
+            });
+            row.addView(chipEvents);
+        }
         TextView chipView2 = this.ui.chipView(this, "Hex", this.bodyHex);
         chipView2.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda63
             @Override // android.view.View.OnClickListener
@@ -7942,7 +9029,7 @@ public final class MainActivity extends Activity {
         });
         row.addView(chipView2);
         TextView chipRaw = this.ui.chipView(this, "Raw", this.bodyRaw);
-        chipRaw.setOnClickListener(view -> { this.bodyRaw = !this.bodyRaw; if (this.bodyRaw) this.bodyHex = false; renderDetail(); });
+        chipRaw.setOnClickListener(view -> { this.bodyRaw = !this.bodyRaw; if (this.bodyRaw) { this.bodyHex = false; this.bodySseEvents = false; this.bodySseChat = false; } renderDetail(); });
         row.addView(chipRaw);
         final boolean isBinary2 = isBinary(bArr);
         TextView chipView3 = this.ui.chipView(this, isBinary2 ? "复制 Base64" : "复制", false);
@@ -7950,7 +9037,7 @@ public final class MainActivity extends Activity {
         chipView3.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda64
             @Override // android.view.View.OnClickListener
             public final void onClick(View view) {
-                MainActivity.this.m39lambda$detailBody$230$comyuezyucaptureMainActivity(isBinary2, bArr, str13, str14, view);
+                MainActivity.this.m39lambda$detailBody$230$comyuezyucaptureMainActivity(isBinary2, bArr, (sseDigestMode || sseChatMode) ? sseDigest : str13, str14, view);
             }
         });
         row.addView(chipView3);
@@ -7964,7 +9051,7 @@ public final class MainActivity extends Activity {
         row.addView(iconBtn("search", this.ui.text, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda66
             @Override // java.lang.Runnable
             public final void run() {
-                MainActivity.this.m42lambda$detailBody$233$comyuezyucaptureMainActivity(bodyText(bArr, lowerCase));
+                MainActivity.this.m42lambda$detailBody$233$comyuezyucaptureMainActivity(bArr, lowerCase);
             }
         }));
         TextView tv4 = this.ui.tv(this, Query.humanSize(bArr.length), 12.0f, this.ui.sub, false);
@@ -7982,7 +9069,12 @@ public final class MainActivity extends Activity {
             });
             row.addView(chipView4);
         }
-        linearLayout.addView(row);
+        // Chip row can overflow (SSE adds 事件 chip): scroll horizontally
+        // so the trailing size text is never cut off at the right edge.
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.addView(row);
+        linearLayout.addView(chipScroll);
         float f4 = 6.0f;
         if (this.bodyHex) {
             str5 = bodyText;
@@ -8124,7 +9216,22 @@ public final class MainActivity extends Activity {
             if (this.bodyRaw) {
                 int cap17 = this.bodyExpanded ? 400000 : i2;
                 String raw17 = str5.length() <= cap17 ? str5 : str5.substring(0, cap17) + "\n...（过长已截断，点上方「展开全部」或复制得全文）";
-                linearLayout.addView(monoText(raw17));
+                linearLayout.addView(highlightBodySearch(monoText(raw17)));
+                return;
+            }
+            if (sseChatMode) {
+                renderSseChat(linearLayout, sseBlocks);
+                return;
+            }
+            if (sseDigestMode) {
+                int capD = this.bodyExpanded ? 400000 : i2;
+                String digestText = sseDigest.length() <= capD ? sseDigest
+                    : sseDigest.substring(0, capD) + "\n...（过长已截断，点上方「展开全部」）";
+                TextView digestTv = this.ui.tv(this, digestText, 14.5f, this.ui.text, false);
+                digestTv.setTextIsSelectable(true);
+                digestTv.setLineSpacing(0.0f, 1.25f);
+                digestTv.setPadding(0, this.ui.dp(this, 8.0f), 0, this.ui.dp(this, 8.0f));
+                linearLayout.addView(highlightBodySearch(digestTv));
                 return;
             }
             if (str13 != null) {
@@ -8139,7 +9246,7 @@ public final class MainActivity extends Activity {
                 });
                 linearLayout.addView(chipView5);
                 String foldLines = foldLines(str15);
-                linearLayout.addView((z || !this.state.store.settings.codeColor) ? monoCode(foldLines) : monoJson(foldLines));
+                linearLayout.addView(highlightBodySearch((z || !this.state.store.settings.codeColor) ? monoCode(foldLines) : monoJson(foldLines)));
                 return;
             }
             if (!lowerCase.contains("x-www-form-urlencoded")) {
@@ -8160,7 +9267,7 @@ public final class MainActivity extends Activity {
             }
             int cap17b = this.bodyExpanded ? 400000 : i2;
             String str17 = str6.length() <= cap17b ? str6 : str6.substring(0, cap17b) + "\n...（过长已截断，点上方「展开全部」或复制得全文）";
-            linearLayout.addView(isBinary2 ? monoText(str17) : monoCode(str17));
+            linearLayout.addView(highlightBodySearch(isBinary2 ? monoText(str17) : monoCode(str17)));
             return;
         }
         if (bArr.length < 5) {
@@ -8178,6 +9285,27 @@ public final class MainActivity extends Activity {
         linearLayout.addView(monoText(Query.hexDump(bArr, this.bodyExpanded ? i : 65536)));
     }
 
+    // vc829: body find used to only toast a count; matches are now
+    // highlighted in place (same span style as raw search).
+    TextView highlightBodySearch(TextView tv) {
+        if (this.bodySearch == null || this.bodySearch.isEmpty()) return tv;
+        CharSequence cur = tv.getText();
+        if (cur == null || cur.length() > 400000) return tv;
+        SpannableStringBuilder ssb = new SpannableStringBuilder(cur);
+        String hay = cur.toString().toLowerCase(Locale.ROOT);
+        String needle = this.bodySearch.toLowerCase(Locale.ROOT);
+        int from = 0, spans = 0;
+        while (spans < 2000) {
+            int at = hay.indexOf(needle, from);
+            if (at < 0) break;
+            ssb.setSpan(new BackgroundColorSpan(-7705344), at, at + needle.length(), 33);
+            from = at + needle.length();
+            spans++;
+        }
+        if (spans > 0) tv.setText(ssb);
+        return tv;
+    }
+
     /* renamed from: lambda$detailBody$228$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m37lambda$detailBody$228$comyuezyucaptureMainActivity(View view) {
         this.bodyHex = false;
@@ -8189,15 +9317,29 @@ public final class MainActivity extends Activity {
     /* synthetic */ void m38lambda$detailBody$229$comyuezyucaptureMainActivity(View view) {
         this.bodyHex = true;
         this.bodyRaw = false;
+        this.bodySseEvents = false;
+        this.bodySseChat = false;
         renderDetail();
     }
 
     /* renamed from: lambda$detailBody$230$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m39lambda$detailBody$230$comyuezyucaptureMainActivity(boolean z, byte[] bArr, String str, String str2, View view) {
+        if (bArr != null && bArr.length > 512 * 1024 && (z || str == null)) {
+            // Base64/text decode of a multi-MB body on the UI thread
+            // froze the detail page; encode off-thread, copy on UI.
+            final byte[] capBody = bArr;
+            final boolean capBinary = z;
+            new Thread(() -> {
+                final String outText = capBinary
+                        ? Base64.encodeToString(capBody, 2) : bodyText(capBody);
+                postAlive(() -> copy("body", outText));
+            }, "yc-copy").start();
+            return;
+        }
         if (z) {
-            str = Base64.encodeToString(bArr, 2);
+            str = Base64.encodeToString(bArr == null ? new byte[0] : bArr, 2);
         } else if (str == null) {
-            str = bodyText(bArr);
+            str = bodyText(bArr == null ? new byte[0] : bArr);
         }
         copy("body", str);
     }
@@ -8228,33 +9370,26 @@ public final class MainActivity extends Activity {
     }
 
     /* renamed from: lambda$detailBody$233$com-yuez-yucapture-MainActivity, reason: not valid java name */
-    /* synthetic */ void m42lambda$detailBody$233$comyuezyucaptureMainActivity(final String str) {
+    /* synthetic */ void m42lambda$detailBody$233$comyuezyucaptureMainActivity(final byte[] bArr, final String str) {
         inputDialog("搜索响应体", "", new Consumer() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda59
             @Override // java.util.function.Consumer
             public final void accept(Object obj) {
-                MainActivity.this.m41lambda$detailBody$232$comyuezyucaptureMainActivity(str, (String) obj);
+                MainActivity.this.m41lambda$detailBody$232$comyuezyucaptureMainActivity(bArr, str, (String) obj);
             }
         });
     }
 
     /* renamed from: lambda$detailBody$232$com-yuez-yucapture-MainActivity, reason: not valid java name */
-    /* synthetic */ void m41lambda$detailBody$232$comyuezyucaptureMainActivity(String str, String str2) {
+    /* synthetic */ void m41lambda$detailBody$232$comyuezyucaptureMainActivity(byte[] bArr, String str, String str2) {
         String trim = str2.trim();
         if (trim.isEmpty()) {
             return;
         }
-        int i = 0;
-        int i2 = 0;
-        while (true) {
-            int indexOf = str.toLowerCase(Locale.ROOT).indexOf(trim.toLowerCase(Locale.ROOT), i);
-            if (indexOf < 0) {
-                m574lambda$writeToUri$85$comyuezyucaptureMainActivity("找到 " + i2 + " 处「" + trim + "」");
-                return;
-            } else {
-                i2++;
-                i = indexOf + trim.length();
-            }
-        }
+        int i2 = Query.countOccurrences(bodyText(bArr, str), trim);
+        this.bodySearch = trim;
+        this.bodyHex = false; // highlight lives in the text view
+        renderDetail();
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("找到 " + i2 + " 处「" + trim + "」，已高亮");
     }
 
     /* renamed from: lambda$detailBody$234$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -8621,6 +9756,14 @@ public final class MainActivity extends Activity {
             renderHome(true);
             return;
         }
+        // vc847: BACK in multi-select exited the app instead of
+        // leaving multi-select (search/history already handled).
+        if (this.page.equals("home") && this.multiMode) {
+            this.multiMode = false;
+            this.multiSelected.clear();
+            renderHome(true);
+            return;
+        }
         if (this.page.equals("home") && this.historyRecords != null) {
             this.historyRecords = null;
             this.historySessionId = 0L;
@@ -8654,9 +9797,15 @@ public final class MainActivity extends Activity {
         if (i <= 0) {
             return 0;
         }
-        long currentTimeMillis = System.currentTimeMillis() - (i * 86400000);
+        // vc829: i*86400000 overflowed int at the default 30 days
+        // (2592000000 wraps negative), making the cutoff a future
+        // time and pruning EVERY unstarred session whenever the
+        // history page opened. Long math + never prune the live
+        // capture session.
+        long currentTimeMillis = System.currentTimeMillis() - (i * 86400000L);
         for (Store.SessionInfo sessionInfo : this.state.store.listSessions(this.state.historyDir)) {
-            if (!sessionInfo.starred && sessionInfo.id < currentTimeMillis) {
+            if (!sessionInfo.starred && sessionInfo.id != this.state.store.currentSessionId
+                    && sessionInfo.id < currentTimeMillis) {
                 this.state.store.deleteSession(this.state.historyDir, sessionInfo.id);
                 i2++;
             }
@@ -8706,7 +9855,8 @@ public final class MainActivity extends Activity {
 
     void renderHistory() {
         pruneHistory();
-        LinearLayout pageScaffold = pageScaffold("历史记录", this.state.store.listSessions(this.state.historyDir).size() + " 个会话");
+        final List<Store.SessionInfo> histSessions = this.state.store.listSessions(this.state.historyDir);
+        LinearLayout pageScaffold = pageScaffold("历史记录", histSessions.size() + " 个会话");
         this.scaffoldBar.addView(iconBtn("compare", this.ui.text, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda478
             @Override // java.lang.Runnable
             public final void run() {
@@ -8754,7 +9904,7 @@ public final class MainActivity extends Activity {
         final Runnable runnable = new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda481
             @Override // java.lang.Runnable
             public final void run() {
-                MainActivity.this.m407lambda$renderHistory$255$comyuezyucaptureMainActivity(iArr, col, tv, tv2, view, view2);
+                MainActivity.this.m407lambda$renderHistory$255$comyuezyucaptureMainActivity(iArr, col, tv, tv2, view, view2, histSessions);
             }
         };
         final Runnable runnable2 = new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda482
@@ -8785,6 +9935,7 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderHistory$243$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m395lambda$renderHistory$243$comyuezyucaptureMainActivity() {
+        if (this.state.store.listSessions(this.state.historyDir).isEmpty()) { showNotice("暂无历史会话可清空"); return; }
         confirm("清空历史", "删除全部未星标历史会话？星标与当前抓包会话保留，收藏不受影响。", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda609
             @Override // java.lang.Runnable
             public final void run() {
@@ -8805,7 +9956,7 @@ public final class MainActivity extends Activity {
     }
 
     /* renamed from: lambda$renderHistory$255$com-yuez-yucapture-MainActivity, reason: not valid java name */
-    /* synthetic */ void m407lambda$renderHistory$255$comyuezyucaptureMainActivity(final int[] iArr, LinearLayout linearLayout, TextView textView, TextView textView2, View view, View view2) {
+    /* synthetic */ void m407lambda$renderHistory$255$comyuezyucaptureMainActivity(final int[] iArr, LinearLayout linearLayout, TextView textView, TextView textView2, View view, View view2, List<Store.SessionInfo> histSessions) {
         StringBuilder sb;
         String sb2;
         int i = 0;
@@ -8815,9 +9966,9 @@ public final class MainActivity extends Activity {
         textView2.setTextColor(this.ui.sub);
         view.setBackgroundColor(this.ui.accent);
         view2.setBackgroundColor(0);
-        List<Store.SessionInfo> listSessions = this.state.store.listSessions(this.state.historyDir);
+        List<Store.SessionInfo> listSessions = histSessions;
         if (listSessions.isEmpty()) {
-            TextView tv = this.ui.tv(this, "", 14.0f, this.ui.sub, false);
+            TextView tv = this.ui.tv(this, "暂无历史会话\n开始抓包后会自动保存", 14.0f, this.ui.sub, false);
             tv.setGravity(17);
             tv.setPadding(this.ui.dp(this, 24.0f), this.ui.dp(this, 160.0f), this.ui.dp(this, 24.0f), 0);
             linearLayout.addView(tv);
@@ -8882,6 +10033,10 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderHistory$246$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m398lambda$renderHistory$246$comyuezyucaptureMainActivity(final Store.SessionInfo sessionInfo) {
+        if (sessionInfo.id == this.state.store.currentSessionId && this.state.capturing) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("当前抓包会话不能删除，请先停止抓包");
+            return;
+        }
         confirm("删除会话", "删除这条历史会话？", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda473
             @Override // java.lang.Runnable
             public final void run() {
@@ -8938,42 +10093,47 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderHistory$253$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m405lambda$renderHistory$253$comyuezyucaptureMainActivity(final Store.SessionInfo sessionInfo, DialogInterface dialogInterface, int i) {
-        final List<Record> loadSession = this.state.store.loadSession(this.state.historyDir, sessionInfo.id);
-        if (i == 0) {
-            exportHarRecords(loadSession, "yucapture-history.har");
+        // Rename/star/delete must not load the whole session: the old
+        // code synchronously read every record body on the UI thread
+        // before branching, so even renaming a big session froze.
+        if (i == 2) {
+            inputDialog("重命名", sessionInfo.name != null ? sessionInfo.name : "", new Consumer() {
+                @Override // java.util.function.Consumer
+                public final void accept(Object obj) {
+                    MainActivity.this.m402lambda$renderHistory$250$comyuezyucaptureMainActivity(sessionInfo, (String) obj);
+                }
+            });
             return;
         }
-        if (i == 1) {
-            shareHarRecords(loadSession, "yucapture-history.har");
+        if (i == 3) {
+            this.state.store.setStar(this.state.historyDir, sessionInfo.id, !sessionInfo.starred);
+            renderHistory();
             return;
         }
-        if (i != 2) {
-            if (i == 3) {
-                this.state.store.setStar(this.state.historyDir, sessionInfo.id, !sessionInfo.starred);
-                renderHistory();
-                return;
-            } else if (i == 4) {
-                menuItems(new String[]{"我的收藏", "API集合"}, i2 -> m403lambda$renderHistory$251$comyuezyucaptureMainActivity(loadSession, null, i2));
-                return;
-            } else if (sessionInfo.id == this.state.store.currentSessionId && this.state.capturing) {
+        if (i == 5) {
+            if (sessionInfo.id == this.state.store.currentSessionId && this.state.capturing) {
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("当前抓包会话不能删除，请先停止抓包");
                 return;
-            } else {
-                confirm("删除", "删除这条历史会话？", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda222
-                    @Override // java.lang.Runnable
-                    public final void run() {
-                        MainActivity.this.m404lambda$renderHistory$252$comyuezyucaptureMainActivity(sessionInfo);
-                    }
-                });
-                return;
             }
+            confirm("删除", "删除这条历史会话？", new Runnable() {
+                @Override // java.lang.Runnable
+                public final void run() {
+                    MainActivity.this.m404lambda$renderHistory$252$comyuezyucaptureMainActivity(sessionInfo);
+                }
+            });
+            return;
         }
-        inputDialog("重命名", sessionInfo.name != null ? sessionInfo.name : "", new Consumer() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda220
-            @Override // java.util.function.Consumer
-            public final void accept(Object obj) {
-                MainActivity.this.m402lambda$renderHistory$250$comyuezyucaptureMainActivity(sessionInfo, (String) obj);
-            }
-        });
+        // Export/share/add-to: load off the UI thread, then act.
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("正在加载会话…");
+        new Thread(() -> {
+            final List<Record> loadSession = this.state.store.loadSession(this.state.historyDir, sessionInfo.id);
+            postAlive(() -> {
+                if (i == 0) exportHarRecords(loadSession, "yucapture-history.har");
+                else if (i == 1) shareHarRecords(loadSession, "yucapture-history.har");
+                else if (i == 4) menuItems(new String[]{"我的收藏", "API集合"},
+                    i2 -> m403lambda$renderHistory$251$comyuezyucaptureMainActivity(loadSession, null, i2));
+            });
+        }, "yc-history-load").start();
     }
 
     /* renamed from: lambda$renderHistory$250$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -8985,25 +10145,40 @@ public final class MainActivity extends Activity {
     /* renamed from: lambda$renderHistory$251$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m403lambda$renderHistory$251$comyuezyucaptureMainActivity(List list, DialogInterface dialogInterface, int i) {
         if (i == 0) {
-            Iterator it = list.iterator();
-            while (it.hasNext()) {
-                Record record = (Record) it.next();
-                record.favorite = true;
-                saveFavoriteCached(record);
+            // One save for the whole session (old: saveFavorites reload+
+            // rewrite per record on the UI thread, O(n^2) freeze).
+            Record[] arr = new Record[list.size()];
+            for (int k = 0; k < list.size(); k++) {
+                Record r = (Record) list.get(k);
+                r.favorite = true;
+                arr[k] = r;
             }
+            this.state.store.saveFavorites(this.state.historyDir, arr);
+            invalidateFavorites();
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已添加 " + list.size() + " 条到我的收藏");
             return;
         }
-        Iterator it2 = list.iterator();
-        int i2 = 0;
-        while (it2.hasNext()) {
-            Record record2 = (Record) it2.next();
-            if (record2.url != null && record2.url.startsWith("http")) {
-                saveRecordToApi(record2);
-                i2++;
-            }
+        // One collection load+save; count only records actually stored.
+        List<Store.ApiItem> items = loadApiItemsCached();
+        String folder = this.apiFolder.equals("全部") ? "默认集合" : this.apiFolder;
+        int added = 0, skipped = 0;
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        for (Store.ApiItem a : items) keys.add(a.method + "\u0000" + a.url + "\u0000" + a.folder + "\u0000" + a.name);
+        for (Object o : list) {
+            Record r = (Record) o;
+            if (r.url == null || !(r.url.startsWith("http://") || r.url.startsWith("https://"))) { skipped++; continue; }
+            Store.ApiItem item = Store.ApiItem.fromRecord(r, folder);
+            String k = item.method + "\u0000" + item.url + "\u0000" + item.folder + "\u0000" + item.name;
+            if (!keys.add(k)) { skipped++; continue; }
+            items.add(0, item);
+            added++;
         }
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已添加 " + i2 + " 条到API集合");
+        if (added > 0 && !saveApiItemsCached(items)) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("添加到API集合失败：内容过长或存储异常");
+            return;
+        }
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已添加 " + added + " 条到API集合"
+            + (skipped > 0 ? "，跳过 " + skipped + " 条（无http URL或已存在）" : ""));
     }
 
     /* renamed from: lambda$renderHistory$252$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -9035,37 +10210,48 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderHistory$259$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m410lambda$renderHistory$259$comyuezyucaptureMainActivity(final int i, final int[] iArr, final LinearLayout linearLayout) {
-        ArrayList arrayList = new ArrayList();
+        // Bounded retention: the UI shows the newest 301, but the old
+        // code kept EVERY record body of EVERY session in memory at
+        // once. Keep only the newest 1000 in a min-heap; count total
+        // for the footer. Sessions are loaded one at a time.
+        final java.util.PriorityQueue<Record> heap = new java.util.PriorityQueue<>(
+                (a, b) -> Long.compare(a.reqStart, b.reqStart));
         HashSet hashSet = new HashSet();
+        final int[] total = {0};
+        java.util.function.Consumer<Record> offer = record -> {
+            if (record == null) return;
+            if (!hashSet.add(record.sessionId + ":" + record.id)) return;
+            total[0]++;
+            if (heap.size() < 1000) heap.add(record);
+            else if (!heap.isEmpty() && record.reqStart > heap.peek().reqStart) {
+                heap.poll();
+                heap.add(record);
+            }
+        };
         Iterator<Store.SessionInfo> it = this.state.store.listSessions(this.state.historyDir).iterator();
         while (it.hasNext()) {
-            for (Record record : this.state.store.loadSession(this.state.historyDir, it.next().id)) {
-                if (hashSet.add(record.sessionId + ":" + record.id)) {
-                    arrayList.add(record);
-                }
-            }
+            for (Record record : this.state.store.loadSession(this.state.historyDir, it.next().id))
+                offer.accept(record);
         }
-        for (Record record2 : this.state.store.records) {
-            if (hashSet.add(record2.sessionId + ":" + record2.id)) {
-                arrayList.add(record2);
-            }
-        }
-        postAlive(new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda115
+        for (Record record2 : this.state.store.records) offer.accept(record2);
+        final ArrayList arrayList = new ArrayList(heap);
+        final int totalCount = total[0];
+        postAlive(new Runnable() {
             @Override // java.lang.Runnable
             public final void run() {
-                MainActivity.this.m409lambda$renderHistory$258$comyuezyucaptureMainActivity(i, iArr, linearLayout, arrayList);
+                MainActivity.this.m409lambda$renderHistory$258$comyuezyucaptureMainActivity(i, iArr, linearLayout, arrayList, totalCount);
             }
         });
     }
 
     /* renamed from: lambda$renderHistory$258$com-yuez-yucapture-MainActivity, reason: not valid java name */
-    /* synthetic */ void m409lambda$renderHistory$258$comyuezyucaptureMainActivity(int i, int[] iArr, LinearLayout linearLayout, List list) {
+    /* synthetic */ void m409lambda$renderHistory$258$comyuezyucaptureMainActivity(int i, int[] iArr, LinearLayout linearLayout, List list, int totalCount) {
         if (!this.page.equals("history") || i != iArr[0]) {
             return;
         }
         linearLayout.removeAllViews();
         if (list.isEmpty()) {
-            TextView tv = this.ui.tv(this, "", 14.0f, this.ui.sub, false);
+            TextView tv = this.ui.tv(this, "暂无接口记录", 14.0f, this.ui.sub, false);
             tv.setGravity(17);
             tv.setPadding(0, this.ui.dp(this, 48.0f), 0, 0);
             linearLayout.addView(tv);
@@ -9099,7 +10285,8 @@ public final class MainActivity extends Activity {
             }
             LinearLayout row = this.ui.row(this);
             row.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 9.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 9.0f));
-            TextView tv3 = this.ui.tv(this, record.method, 12.5f, record.method.equals("GET") ? this.ui.good : record.method.equals("POST") ? this.ui.warnText : this.ui.accentText, true);
+            String methodText = record.method == null ? "" : record.method;
+            TextView tv3 = this.ui.tv(this, methodText, 12.5f, methodText.equals("GET") ? this.ui.good : methodText.equals("POST") ? this.ui.warnText : this.ui.accentText, true);
             tv3.setLayoutParams(new LinearLayout.LayoutParams(this.ui.dp(this, 64.0f), -2));
             row.addView(tv3);
             TextView tv4 = this.ui.tv(this, record.url, 13.0f, this.ui.text, false);
@@ -9119,8 +10306,8 @@ public final class MainActivity extends Activity {
             i2 = i3;
             str = format;
         }
-        if (list.size() > 301) {
-            TextView tv5 = this.ui.tv(this, "共 " + list.size() + " 条，仅显示最近 301 条；完整记录在各历史会话中查看。", 12.0f, this.ui.sub, false);
+        if (totalCount > 301) {
+            TextView tv5 = this.ui.tv(this, "共 " + totalCount + " 条，仅显示最近 301 条；完整记录在各历史会话中查看。", 12.0f, this.ui.sub, false);
             tv5.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 12.0f));
             linearLayout.addView(tv5);
         }
@@ -9147,7 +10334,7 @@ public final class MainActivity extends Activity {
             }
         }));
         if (arrayList.isEmpty()) {
-            TextView tv = this.ui.tv(this, "", 14.0f, this.ui.sub, false);
+            TextView tv = this.ui.tv(this, "该会话暂无记录", 14.0f, this.ui.sub, false);
             tv.setGravity(17);
             tv.setPadding(this.ui.dp(this, 24.0f), this.ui.dp(this, 160.0f), this.ui.dp(this, 24.0f), 0);
             pageScaffold.addView(tv);
@@ -9179,6 +10366,10 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderHistorySession$265$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m415lambda$renderHistorySession$265$comyuezyucaptureMainActivity() {
+        if (this.historySessionId == this.state.store.currentSessionId && this.state.capturing) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("当前抓包会话不能删除，请先停止抓包");
+            return;
+        }
         confirm("删除会话", "删除这条历史会话？", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda77
             @Override // java.lang.Runnable
             public final void run() {
@@ -9376,17 +10567,72 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // 批F: 系统证书统一口径 = 本进程文件实查 或 su 实查证明(sysCaFp 与当前 CA 指纹一致)。
+    // 顶部 caInstalled() 含这两条,Root 段/安装页用同一口径,不再出现顶部已装、Root 段未装。
+    boolean systemCaProven() {
+        try {
+            if (RootMode.systemCertInstalled(this.state)) return true;
+            return sha256(this.state.ca.certDer()).equals(this.state.prefs().getString("sysCaFp", ""));
+        } catch (Exception e) {
+            return RootMode.systemCertInstalled(this.state);
+        }
+    }
+
+    String appVersionLabel() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            long vc = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+            return pi.versionName + " (" + vc + ")";
+        } catch (Exception e) {
+            return "0.1.0";
+        }
+    }
+
+    String moduleStateLabel() {
+        String st = this.moduleStateCache == null ? "" : this.moduleStateCache;
+        if (st.equals("installed-enabled")) return "模块已写入并启用（重启后生效）";
+        if (st.equals("installed-disabled")) return "模块已写入但已禁用（去 Magisk/KernelSU 管理器启用后重启）";
+        if (st.equals("installed-pending-remove")) return "模块待移除（重启后恢复）";
+        if (st.equals("not-installed")) return "模块未安装";
+        if (st.startsWith("no-root")) return "未取得 Root，查不到模块状态（授权后点重新检测）";
+        return "未检测（App 读不到模块目录，点重新检测用 Root 实查）";
+    }
+
+    // Magisk 页真查: moduleStateSu() 经 su 读 /data/adb,结果进 moduleStateCache 供页面显示。
+    void checkModuleStateSu(final boolean manual) {
+        if (this.moduleChecking) {
+            if (manual) showNotice("正在检测模块状态…");
+            return;
+        }
+        this.moduleChecking = true;
+        if (manual) showNotice("正在请求 Root 授权实查…");
+        new Thread(() -> {
+            String st;
+            try { st = RootMode.moduleStateSu(); }
+            catch (Exception e) { st = "no-root:" + errText(e); }
+            this.moduleStateCache = st;
+            this.moduleChecking = false;
+            this.caInstalledFp = null;
+            postAlive(() -> {
+                if (manual) showNotice("检测完成：" + moduleStateLabel());
+                if (this.page.equals("certInstall") && this.certInstallTab == 2) renderCertInstall(2);
+            });
+        }).start();
+    }
+
     void renderCert() {
         String str;
         String str2 = "";
-        LinearLayout pageScaffold = pageScaffold("证书", "只查装没装");
+        LinearLayout pageScaffold = pageScaffold("证书", "根证书状态");
         if (this.state.ca.regeneratedAfterCorruption) {
             TextView tv = this.ui.tv(this, "检测到旧 CA 文件损坏，已自动重新生成新 CA（旧文件已备份为 .bak），旧证书已失效。", 13.0f, this.ui.bad, false);
             tv.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 10.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 10.0f));
             pageScaffold.addView(tv);
         }
         this.state.ensureCa();
+        boolean sysCa = systemCaProven();
         boolean caInstalled = caInstalled();
+        if (sysCa && !caInstalled) { this.caInstalledFp = null; caInstalled = caInstalled(); }
         LinearLayout col = this.ui.col(this);
         col.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 14.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f));
         col.addView(this.ui.tv(this, "根证书", 16.5f, this.ui.text, true));
@@ -9413,7 +10659,12 @@ public final class MainActivity extends Activity {
         certBtns.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 10.0f));
         Button certCheckBtn = this.ui.button(this, "重新检查", true);
         certCheckBtn.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
-        certCheckBtn.setOnClickListener(v -> renderCert());
+        certCheckBtn.setOnClickListener(v -> {
+            // 重新检查必须清 5 分钟缓存真重查,并 su 实查更新 sysCaFp 证明(完成后自动刷新本页)
+            this.caInstalledFp = null; this.caInstalledAt = 0;
+            probeSystemCaSu(true);
+            renderCert();
+        });
         certBtns.addView(certCheckBtn);
         pageScaffold.addView(certBtns);
         pageScaffold.addView(this.ui.sectionTitle(this, "证书管理"));
@@ -9478,19 +10729,16 @@ public final class MainActivity extends Activity {
         }));
         pageScaffold.addView(this.ui.sectionTitle(this, "Root 增强模式"));
         boolean suAvailable = RootMode.suAvailable();
-        boolean systemCertInstalled = RootMode.systemCertInstalled(this.state);
         Ui ui2 = this.ui;
-        if (suAvailable) {
-            str = "Root 已检测到 · 系统证书" + (systemCertInstalled ? "已安装" : "未安装") + "。";
-        } else {
-            str = "未检测到 su · 系统证书未安装。";
-        }
+        // 与顶部同一口径(sysCa);只装了用户证书时明说,避免同屏自相矛盾
+        String sysPart = sysCa ? "系统证书已安装" : (caInstalled ? "已装为用户证书，系统证书未安装" : "系统证书未安装");
+        str = (suAvailable ? "Root 已检测到 · " : "未检测到 su · ") + sysPart + "。";
         TextView tv2 = ui2.tv(this, str, 13.0f, this.ui.sub, false);
         tv2.setGravity(3);
         tv2.setLineSpacing(this.ui.dp(this, 4.0f), 1.0f);
         tv2.setPadding(this.ui.dp(this, 16.0f), 0, this.ui.dp(this, 16.0f), this.ui.dp(this, 10.0f));
         pageScaffold.addView(tv2);
-        pageScaffold.addView(this.ui.menuRow(this, "grid", "安装证书", "Root设备 / 开发者 / Magisk模块", () -> gotoPage("certInstall")));
+        pageScaffold.addView(this.ui.menuRow(this, "grid", "安装证书", "Root/开发者/Magisk", () -> gotoPage("certInstall")));
     }
 
     /* renamed from: lambda$renderCert$270$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -9664,7 +10912,8 @@ public final class MainActivity extends Activity {
     /* renamed from: lambda$renderCert$285$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m298lambda$renderCert$285$comyuezyucaptureMainActivity(RootMode.Result result) {
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity(result.ok ? "系统证书安装成功，重启目标 App 后生效" : "安装失败：" + result.output);
-        renderCert();
+        if (this.page.equals("cert")) renderCert();
+        else if (this.page.equals("certInstall")) renderCertInstall(this.certInstallTab);
     }
 
     /* renamed from: lambda$renderCert$292$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -9699,7 +10948,7 @@ public final class MainActivity extends Activity {
             this.state.prefs().edit().remove("sysCaFp").apply();
             this.caInstalledFp = null;
         }
-        postIfPage("cert", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda195
+        postAlive(new Runnable() {
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m302lambda$renderCert$289$comyuezyucaptureMainActivity(removeSystemCert);
@@ -9709,8 +10958,10 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderCert$289$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m302lambda$renderCert$289$comyuezyucaptureMainActivity(RootMode.Result result) {
+        // 提示必出(在 certInstall 页点卸载也不丢);只刷新当前证书页,不拽人跳页
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity(result.ok ? "已卸载恢复" : "卸载失败：" + result.output);
-        renderCert();
+        if (this.page.equals("cert")) renderCert();
+        else if (this.page.equals("certInstall")) renderCertInstall(this.certInstallTab);
     }
 
     String sha256(byte[] bArr) throws Exception {
@@ -9762,6 +11013,7 @@ public final class MainActivity extends Activity {
     void shareCert() {
         try {
             File file = new File(getCacheDir(), "share");
+            com.yuez.yucapture.core.Export.pruneOldFiles(file, 24L*3600*1000, System.currentTimeMillis());
             file.mkdirs();
             File file2 = new File(file, "YuCapture-CA-" + System.currentTimeMillis() + ".crt");
             FileOutputStream fileOutputStream = new FileOutputStream(file2);
@@ -10016,11 +11268,15 @@ public final class MainActivity extends Activity {
             body.addView(certBody("1. 一键 Root 安装（推荐）", 17.0f, this.ui.text, true));
             body.addView(certBody("YuCapture 没有电脑版，不用 adb 工具。在本机点下面按钮，授权 Root 后自动把 CA 安装到系统证书目录，可随时卸载恢复。", 14.5f, this.ui.sub, false));
             boolean su = RootMode.suAvailable();
-            boolean sys = RootMode.systemCertInstalled(this.state);
+            boolean sys = systemCaProven();
             body.addView(certBody("当前状态：" + (su ? "已检测到 Root" : "未检测到 su") + " · 系统证书" + (sys ? "已安装" : "未安装"), 13.5f, sys ? this.ui.good : this.ui.sub, false));
             certBtnRow(body, "一键 Root 安装", true, () -> m310lambda$renderCertInstall$298$comyuezyucaptureMainActivity(null));
             certBtnRow(body, "卸载系统证书", false, () -> m305lambda$renderCert$292$comyuezyucaptureMainActivity());
-            certBtnRow(body, "重新检测", false, () -> renderCertInstall(0));
+            certBtnRow(body, "重新检测", false, () -> {
+                this.caInstalledFp = null; this.caInstalledAt = 0;
+                probeSystemCaSu(true);
+                renderCertInstall(0);
+            });
             body.addView(certBody("2. 手动复制文件", 17.0f, this.ui.text, true));
             body.addView(certRich("2.1 下载证书 ", new Object[]{hashF, (Runnable) () -> exportCert("pem", hashF)},
                 "，复制到系统 ", new Object[]{"/system/etc/security/cacerts"},
@@ -10062,7 +11318,10 @@ public final class MainActivity extends Activity {
             body.addView(certIntro("适用于已安装 Magisk / KernelSU 的设备，刷入模块后开机自动把 CA 挂载到系统证书目录。"));
             body.addView(certBody("1. 下载模块", 17.0f, this.ui.text, true));
             body.addView(certBody("模块为共存版：开机合并系统与全部启用模块的 CA（含其他证书模块）后挂载，去重、失败静默回滚不卡开机。旧模块作废，只刷共存版。", 14.5f, this.ui.sub, false));
-            body.addView(certBody("当前状态：" + (RootMode.moduleInstalled() ? "模块已写入（重启后生效）" : "模块未安装"), 13.5f, this.ui.sub, false));
+            if ((this.moduleStateCache == null || this.moduleStateCache.isEmpty()) && !this.moduleChecking) checkModuleStateSu(false);
+            boolean modOk = "installed-enabled".equals(this.moduleStateCache);
+            body.addView(certBody("当前状态：" + (this.moduleChecking ? "正在用 Root 实查模块…" : moduleStateLabel()), 13.5f, modOk ? this.ui.good : this.ui.sub, false));
+            certBtnRow(body, "重新检测（Root 实查）", false, () -> checkModuleStateSu(true));
             certBtnRow(body, "导出 Magisk 模块 (.zip)", true, () -> exportMagisk());
             body.addView(certBody("2. 刷入模块", 17.0f, this.ui.text, true));
             body.addView(certBody("2.1 打开 Magisk / KernelSU 管理器 -> 模块 -> 从本地安装，选择刚导出的 YuCapture-CA-Magisk.zip。\n2.2 刷入完成后重启手机。\n2.3 回到证书页点重新检查，确认系统证书已安装。", 14.5f, this.ui.sub, false));
@@ -10070,13 +11329,15 @@ public final class MainActivity extends Activity {
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("正在请求 Root 授权…");
                 new Thread(() -> {
                     RootMode.Result r = RootMode.installModule(this.state);
-                    runOnUiThread(() -> { m574lambda$writeToUri$85$comyuezyucaptureMainActivity(r.ok ? "模块已写入，重启后生效" : "失败：" + r.output); renderCertInstall(2); });
+                    if (r.ok) { this.moduleStateCache = "installed-enabled"; this.caInstalledFp = null; }
+                    runOnUiThread(() -> { m574lambda$writeToUri$85$comyuezyucaptureMainActivity(r.ok ? "模块已写入，重启后生效" : "失败：" + r.output); if (this.page.equals("certInstall") && this.certInstallTab == 2) renderCertInstall(2); });
                 }).start();
             }));
             certBtnRow(body, "移除模块", false, () -> confirm("移除模块", "移除 YuCapture CA 模块，重启后恢复？", () -> {
                 new Thread(() -> {
                     RootMode.Result r = RootMode.removeModule();
-                    runOnUiThread(() -> { m574lambda$writeToUri$85$comyuezyucaptureMainActivity(r.ok ? "模块已移除，重启后恢复" : "失败：" + r.output); renderCertInstall(2); });
+                    if (r.ok) { this.moduleStateCache = "not-installed"; this.caInstalledFp = null; }
+                    runOnUiThread(() -> { m574lambda$writeToUri$85$comyuezyucaptureMainActivity(r.ok ? "模块已移除，重启后恢复" : "失败：" + r.output); if (this.page.equals("certInstall") && this.certInstallTab == 2) renderCertInstall(2); });
                 }).start();
             }));
             TextView note = certRich(new Object[]{"* "},
@@ -10438,12 +11699,16 @@ public final class MainActivity extends Activity {
         for(String[] opt:themeOpts){
             boolean sel=state.themeMode.equals(opt[0]);
             FrameLayout btn=new FrameLayout(this);
-            int bs=ui.dp(this,48);
-            LinearLayout.LayoutParams blp=new LinearLayout.LayoutParams(bs,bs);
+            LinearLayout.LayoutParams blp=new LinearLayout.LayoutParams(ui.dp(this,56),ui.dp(this,58));
             blp.rightMargin=ui.dp(this,12);btn.setLayoutParams(blp);
-            btn.setBackground(sel?ui.round(this,ui.chip,0,6):null);
-            IconView iv=new IconView(this,opt[1],sel?ui.accent:ui.sub,20);
-            btn.addView(iv,new FrameLayout.LayoutParams(ui.dp(this,20),ui.dp(this,20),Gravity.CENTER));
+            btn.setBackground(sel?ui.round(this,ui.chip,ui.accent,6):null);
+            IconView iv=new IconView(this,opt[1],sel?ui.accentText:ui.sub,20);
+            FrameLayout.LayoutParams ivlp=new FrameLayout.LayoutParams(ui.dp(this,20),ui.dp(this,20),Gravity.TOP|Gravity.CENTER_HORIZONTAL);
+            ivlp.topMargin=ui.dp(this,8);btn.addView(iv,ivlp);
+            TextView lb=ui.tv(this,opt[0].equals("浅色")?"亮色":opt[0].equals("深色")?"暗色":"跟随系统",11.5f,sel?ui.accentText:ui.sub,sel);
+            lb.setGravity(17);
+            FrameLayout.LayoutParams lblp=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);
+            lblp.bottomMargin=ui.dp(this,6);btn.addView(lb,lblp);
             btn.setContentDescription(opt[0]);
             btn.setClickable(true);
             btn.setOnClickListener(v->{
@@ -10472,7 +11737,7 @@ public final class MainActivity extends Activity {
             int ds=ui.dp(this,36);
             LinearLayout.LayoutParams dlp=new LinearLayout.LayoutParams(ds,ds);
             dlp.rightMargin=ui.dp(this,12);dot.setLayoutParams(dlp);
-            dot.setBackground(sel?ui.round(this,ui.chip,0,6):null);
+            dot.setBackground(sel?ui.round(this,ui.chip,ui.accent,6):null);
             View disc=new View(this);
             android.graphics.drawable.GradientDrawable discG=new android.graphics.drawable.GradientDrawable();discG.setShape(android.graphics.drawable.GradientDrawable.OVAL);discG.setColor(Ui.accentPair(name,ui.dark)[0]);disc.setBackground(discG);
             dot.addView(disc,new FrameLayout.LayoutParams(ui.dp(this,17),ui.dp(this,17),Gravity.CENTER));
@@ -10489,7 +11754,7 @@ public final class MainActivity extends Activity {
         int cds=ui.dp(this,36);
         LinearLayout.LayoutParams cdlp=new LinearLayout.LayoutParams(cds,cds);
         cdlp.rightMargin=ui.dp(this,12);customDot.setLayoutParams(cdlp);
-        customDot.setBackground(s.accentName.startsWith("#")?ui.round(this,ui.chip,0,6):null);
+        customDot.setBackground(s.accentName.startsWith("#")?ui.round(this,ui.chip,ui.accent,6):null);
         View rainbow=new View(this);
         android.graphics.drawable.GradientDrawable rg=new android.graphics.drawable.GradientDrawable(
             android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
@@ -10538,7 +11803,36 @@ public final class MainActivity extends Activity {
         col.addView(ui.menuRow(this,"history","查看调试日志",state.store.debugLog.size()+" 条",()->gotoPage("debuglog")));
         col.addView(ui.sectionTitle(this,"安全"));
         col.addView(switchRow2("数据脱敏","导出/分享HAR、MCP 与报告中打码；复制cURL/代码、Postman导出不打码。",s.maskData,v->{s.maskData=v;state.saveSettings();}));
-        col.addView(switchRow2("本机监听","代理仅监听 127.0.0.1，局域网设备无法连接（重启抓包生效）。",s.localOnly,v->{s.localOnly=v;state.saveSettings();}));
+        col.addView(switchRow2("本机监听","仅代理模式生效：代理仅监听 127.0.0.1，局域网设备无法连接；VPN 模式本就只听本机，开/关无区别（重启抓包生效）。",s.localOnly,v->{s.localOnly=v;state.saveSettings();}));
+        col.addView(ui.sectionTitle(this,"权限"));
+        boolean notifOn;
+        try{ android.app.NotificationManager nm=(android.app.NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
+            notifOn=nm!=null&&nm.areNotificationsEnabled()
+                &&(Build.VERSION.SDK_INT<33||checkSelfPermission("android.permission.POST_NOTIFICATIONS")==0);
+        }catch(Exception e){ notifOn=false; }
+        col.addView(ui.menuRowSub(this,"alert","通知权限",notifOn?"已开启":"未开启，点此去系统设置开启（抓包/MCP 常驻通知需要）",()->{
+            try{ Intent ni=new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                ni.putExtra(Settings.EXTRA_APP_PACKAGE,getPackageName()); startActivity(ni);
+            }catch(Exception e){
+                try{ Intent ai=new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    ai.setData(Uri.parse("package:"+getPackageName())); startActivity(ai);
+                }catch(Exception e2){ showNotice("请到系统设置-应用-YuCapture-通知里开启"); }
+            }
+        }));
+        boolean battFree=false;
+        try{ android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
+            battFree=pm!=null&&pm.isIgnoringBatteryOptimizations(getPackageName());
+        }catch(Exception e){}
+        final boolean battFreeF=battFree;
+        col.addView(ui.menuRowSub(this,"activity","电池优化",battFreeF?"已忽略（后台不易被杀）":"未忽略，点此允许忽略（抓包/MCP 后台保活）",()->{
+            if(battFreeF){ showNotice("已忽略电池优化；部分手机还需在系统设置里允许 YuCapture 自启动"); return; }
+            try{ Intent bi=new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                bi.setData(Uri.parse("package:"+getPackageName())); startActivity(bi);
+            }catch(Exception e){
+                try{ startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); }
+                catch(Exception e2){ showNotice("请到系统设置-电池里把 YuCapture 设为不优化，并允许自启动"); }
+            }
+        }));
         col.addView(ui.sectionTitle(this,"抓包"));
         col.addView(switchRow("增强模式（HTTPS 解密）",s.decrypt,v->{s.decrypt=v;state.saveSettings();}));
         col.addView(switchRow("拦截 QUIC（UDP 443 回退 TCP，仅 VPN+增强模式）",s.blockQuic,v->{s.blockQuic=v;state.saveSettings();}));
@@ -10548,8 +11842,16 @@ public final class MainActivity extends Activity {
         col.addView(ui.menuRow(this,"shield","SSL代理",s.sslProfile,()->gotoPage("ssl")));
         col.addView(ui.menuRow(this,"bulb","自动高亮",s.highlightOn?"开":"关",()->gotoPage("highlight")));
         col.addView(ui.menuRow(this,"edit","改写规则与断点",state.store.rules.rules.size()+" 条",()->gotoPage("rules")));
+        col.addView(ui.menuRow(this,"shield","屏蔽管理（域名/CSS/JS/图片）",s.blockOn?"已开启":"关",()->gotoPage("block")));
         col.addView(ui.sectionTitle(this,"存储"));
-        col.addView(ui.menuRow(this,"history","历史记录占用",Query.humanSize(state.historyBytes()),null));
+        // Occupancy stats walk the filesystem; cache 5s so theme/accent
+        // re-renders of settings don't re-stat every file on the UI thread.
+        if(System.currentTimeMillis()-settingsBytesAt>5000){
+            settingsBytesAt=System.currentTimeMillis();
+            settingsHistBytes=state.historyBytes();
+            settingsCacheBytes=dirBytes(getCacheDir());
+        }
+        col.addView(ui.menuRow(this,"history","历史记录占用",Query.humanSize(settingsHistBytes),null));
         col.addView(ui.menuRow(this,"list","记录上限（超出删最旧非收藏）",String.valueOf(s.maxRecords),()->
             inputDialogValid("记录上限（100-50000）",String.valueOf(s.maxRecords),v->{
                 try{
@@ -10572,6 +11874,7 @@ public final class MainActivity extends Activity {
                 state.store.records.clear();
                 state.store.settings.apiFolders.clear();state.saveSettings();
                 historyRecords=null;historySessionId=0;
+                settingsBytesAt=0; // 清空后占用数立即重算,不显示 5 秒缓存旧数
                 apiItemsCache=null;invalidateFavorites();deletedStack.clear();
                 showNotice(fail==0?"已清空":"有 "+fail+" 个文件删除失败，请重试");
                 renderSettings();
@@ -10580,7 +11883,7 @@ public final class MainActivity extends Activity {
         col.addView(ui.menuRow(this,"shield","证书管理","",()->gotoPage("cert")));
         col.addView(ui.menuRow(this,"shield","SSL证书（客户端证书/上游信任）","",()->gotoPage("sslcert")));
         col.addView(ui.sectionTitle(this,"关于"));
-        col.addView(ui.menuRow(this,"info","版本","0.1.0",null));
+        col.addView(ui.menuRow(this,"info","版本",appVersionLabel(),null));
         col.addView(ui.menuRow(this,"file","文档","",()->gotoPage("about")));
         col.addView(ui.sectionTitle(this,"风险操作"));
         LinearLayout risk=ui.col(this);
@@ -10588,9 +11891,9 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams rlp=new LinearLayout.LayoutParams(-1,-2);
         rlp.setMargins(ui.dp(this,12),ui.dp(this,4),ui.dp(this,12),ui.dp(this,16));
         risk.setLayoutParams(rlp);
-        risk.addView(ui.menuRow(this,"trash","清除缓存",Query.humanSize(dirBytes(getCacheDir())),()->
+        risk.addView(ui.menuRow(this,"trash","清除缓存",Query.humanSize(settingsCacheBytes),()->
             confirm("清除缓存","删除分享临时文件等缓存？历史记录、收藏与集合不受影响。",()->{
-                deleteTree(getCacheDir());
+                deleteTree(getCacheDir());settingsBytesAt=0;
                 showNotice("缓存已清除");renderSettings();
             })));
         risk.addView(ui.menuRow(this,"refresh","重置应用","",()->
@@ -10969,6 +12272,8 @@ public final class MainActivity extends Activity {
         resetApiDraft(false);
         this.apiTabs.clear();
         this.tabsLoaded = false;
+        this.tabsIndexRemap = null;
+        this.draftTabBound = false;
         this.activeTab = -1;
         this.apiAuthType = "无";
         this.apiAuthVal = "";
@@ -11004,6 +12309,8 @@ public final class MainActivity extends Activity {
         new File(getFilesDir(), "ssl-client.p12").delete();
         new File(getFilesDir(), "ssl-trust.crt").delete();
         new File(getFilesDir(), "ssl-server.p12").delete();
+        try { McpBootReceiver.cancelWatchdog(this); } catch (Exception ignored) {}
+        this.state.clearSecretCache();
         this.state.prefs().edit().clear().commit();
         this.state.loadSettings();
         this.state.store.settings.darkTheme = true;
@@ -11032,28 +12339,29 @@ public final class MainActivity extends Activity {
     }
 
     View dropdownRow(String str, String str2, final Runnable runnable) {
+        // vc831 batch1遗留:设置下拉扁平化 -- 单行 名称左/值右+三角,
+        // 去大圆角填充盒,与开关行同一扁平列表语言,底发丝线分隔。
         LinearLayout col = this.ui.col(this);
-        col.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 10.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f));
-        col.addView(this.ui.tv(this, str, 15.0f, this.ui.text, true));
         LinearLayout row = this.ui.row(this);
-        row.setPadding(this.ui.dp(this,14.0f), this.ui.dp(this, 11.0f), this.ui.dp(this,14.0f), this.ui.dp(this, 11.0f));
-        row.setBackground(this.ui.round(this,this.ui.surface,this.ui.line,10.0f));
-        TextView tv = this.ui.tv(this, str2, 14.5f, this.ui.text, false);
-        tv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
-        row.addView(tv);
-        row.addView(new IconView(this, "tri-fill", this.ui.sub, 16.0f));
-        LinearLayout col2 = this.ui.col(this);
-        col2.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout.LayoutParams _dlp=(LinearLayout.LayoutParams)col2.getLayoutParams();_dlp.topMargin=this.ui.dp(this,8.0f);col2.setLayoutParams(_dlp);
-        col2.addView(row);
-        col.addView(col2);
+        row.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 13.0f),
+                this.ui.dp(this, 12.0f), this.ui.dp(this, 13.0f));
+        row.setMinimumHeight(this.ui.dp(this, 48.0f));
+        TextView name = this.ui.tv(this, str, 15.0f, this.ui.text, false);
+        name.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
+        row.addView(name);
+        TextView val = this.ui.tv(this, str2, 14.0f, this.ui.sub, false);
+        val.setPadding(0, 0, this.ui.dp(this, 6.0f), 0);
+        row.addView(val);
+        row.addView(new IconView(this, "tri-fill", this.ui.sub, 14.0f));
+        col.addView(row);
+        View hl = this.ui.hairline(this);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, Math.max(1, this.ui.dp(this, 0.6f)));
+        hlp.leftMargin = this.ui.dp(this, 16.0f);
+        hl.setLayoutParams(hlp);
+        col.addView(hl);
         col.setClickable(true);
-        col.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda47
-            @Override // android.view.View.OnClickListener
-            public final void onClick(View view) {
-                runnable.run();
-            }
-        });
+        col.setContentDescription(str + " " + str2);
+        col.setOnClickListener(v -> runnable.run());
         return col;
     }
 
@@ -11123,8 +12431,13 @@ public final class MainActivity extends Activity {
         frameLayout.setLayoutParams(new LinearLayout.LayoutParams(dp, dp));
         ImageView imageView = new ImageView(this);
         imageView.setLayoutParams(new FrameLayout.LayoutParams(dp, dp));
-        try {
-            imageView.setImageDrawable(packageManager.getApplicationIcon(applicationInfo));
+        Drawable cachedIcon = appsIconCache.get(applicationInfo.packageName);
+        if (cachedIcon != null) {
+            imageView.setImageDrawable(cachedIcon);
+        } else try {
+            Drawable ic = packageManager.getApplicationIcon(applicationInfo);
+            if (ic != null) appsIconCache.put(applicationInfo.packageName, ic);
+            imageView.setImageDrawable(ic);
         } catch (Exception e) {
             try {
                 List<ResolveInfo> queryIntentActivities = packageManager.queryIntentActivities(new Intent("android.intent.action.MAIN").addCategory("android.intent.category.LAUNCHER").setPackage(applicationInfo.packageName), 0);
@@ -11428,18 +12741,21 @@ public final class MainActivity extends Activity {
                 arrayList4.add(applicationInfo4);
             }
         }
-        Comparator comparator = new Comparator() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda55
-            @Override // java.util.Comparator
-            public final int compare(Object obj, Object obj2) {
-                return MainActivity.lambda$renderAppsAdd$382(packageManager, (ApplicationInfo) obj, (ApplicationInfo) obj2);
-            }
-        };
-        arrayList3.sort(comparator);
-        arrayList4.sort(comparator);
+        // Labels first: comparator used to call getApplicationLabel
+        // (PackageManager IPC + resource load) on every comparison.
         final HashMap hashMap2 = new HashMap();
         for (ApplicationInfo applicationInfo5 : arrayList2) {
             hashMap2.put(applicationInfo5.packageName, String.valueOf(packageManager.getApplicationLabel(applicationInfo5)));
         }
+        Comparator<ApplicationInfo> comparator = (a, b) -> {
+            boolean aSys = (a.flags & 1) != 0, bSys = (b.flags & 1) != 0;
+            if (aSys != bSys) return aSys ? 1 : -1;
+            String la = (String) hashMap2.get(a.packageName);
+            String lb = (String) hashMap2.get(b.packageName);
+            return (la == null ? a.packageName : la).compareTo(lb == null ? b.packageName : lb);
+        };
+        arrayList3.sort(comparator);
+        arrayList4.sort(comparator);
         this.appsCacheAll = new ArrayList(arrayList2);
         this.appsCacheLabels = new HashMap(hashMap2);
         postAlive(new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda56
@@ -11528,6 +12844,7 @@ public final class MainActivity extends Activity {
             String str = (String) map.getOrDefault(applicationInfo.packageName, applicationInfo.packageName);
             if (lowerCase.isEmpty() || str.toLowerCase(Locale.ROOT).contains(lowerCase) || applicationInfo.packageName.toLowerCase(Locale.ROOT).contains(lowerCase)) {
                 i++;
+                if (i > 200) break; // text below promised 200; old code built every row
                 boolean contains = settings.selectedApps.contains(applicationInfo.packageName);
                 LinearLayout appRow = appRow(applicationInfo, contains, new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda283
                     @Override // java.lang.Runnable
@@ -11549,7 +12866,7 @@ public final class MainActivity extends Activity {
                 linearLayout.addView(hairline);
             }
         }
-        if (i >= 200) {
+        if (i > 200) {
             TextView tv = this.ui.tv(this, "仅显示前 200 个，输入名称继续筛选", 12.5f, this.ui.sub, false);
             tv.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 12.0f), 0, this.ui.dp(this, 12.0f));
             linearLayout.addView(tv);
@@ -11737,7 +13054,7 @@ public final class MainActivity extends Activity {
         final Store.Settings settings = this.state.store.settings;
         LinearLayout col = this.ui.col(this);
         col.setPadding(this.ui.dp(this, 20.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 20.0f), 0);
-        col.addView(this.ui.tv(this, "绕行名单（永不解密，如银行/支付）", 13.5f, this.ui.accent, true));
+        col.addView(this.ui.tv(this, "绕行名单（永不解密，如银行/支付）", 13.5f, this.ui.accentText, true));
         Iterator it = new ArrayList(settings.sslBypass).iterator();
         while (it.hasNext()) {
             String str = (String) it.next();
@@ -11753,7 +13070,7 @@ public final class MainActivity extends Activity {
             }));
             col.addView(row);
         }
-        TextView tv2 = this.ui.tv(this, "+ 添加绕行域名（支持 *.example.com）", 14.0f, this.ui.accent, false);
+        TextView tv2 = this.ui.tv(this, "+ 添加绕行域名（支持 *.example.com / IPv6）", 14.0f, this.ui.accentText, false);
         tv2.setPadding(0, this.ui.dp(this, 8.0f), 0, this.ui.dp(this, 8.0f));
         tv2.setClickable(true);
         tv2.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda588
@@ -11763,7 +13080,7 @@ public final class MainActivity extends Activity {
             }
         });
         col.addView(tv2);
-        col.addView(this.ui.tv(this, "永不记录名单（命中直通且不生成记录）", 13.5f, this.ui.accent, true));
+        col.addView(this.ui.tv(this, "永不记录名单（命中直通且不生成记录）", 13.5f, this.ui.accentText, true));
         Iterator it2 = new ArrayList(settings.neverRecord).iterator();
         while (it2.hasNext()) {
             String str2 = (String) it2.next();
@@ -11779,7 +13096,7 @@ public final class MainActivity extends Activity {
             }));
             col.addView(row2);
         }
-        TextView tv4 = this.ui.tv(this, "+ 添加永不记录域名（支持 *.example.com）", 14.0f, this.ui.accent, false);
+        TextView tv4 = this.ui.tv(this, "+ 添加永不记录域名（支持 *.example.com / IPv6）", 14.0f, this.ui.accentText, false);
         tv4.setPadding(0, this.ui.dp(this, 8.0f), 0, this.ui.dp(this, 8.0f));
         tv4.setClickable(true);
         tv4.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda590
@@ -11836,38 +13153,189 @@ public final class MainActivity extends Activity {
         });
     }
 
+    /** Normalize a user-typed host pattern for SSL/block lists, or
+     *  null if invalid. Accepts example.com, *.example.com, trailing
+     *  dot FQDNs, host:port, pasted http(s) URLs, IPv4, and IPv6
+     *  (::1, [::1], [::1]:443; returned unbracketed canonical, the
+     *  form CONNECT hosts arrive in). Rejects bad labels
+     *  (-example.com, example-.com, exam_ple.com, a..b), single
+     *  labels (com would suffix-match a whole TLD in block lists;
+     *  localhost excepted), numeric TLDs / malformed IPv4, bare *,
+     *  and wildcard IPs. */
     static String validDomain(String str) {
-        String lowerCase = str == null ? "" : str.trim().toLowerCase(Locale.ROOT);
-        if (lowerCase.startsWith("https://")) {
-            lowerCase = lowerCase.substring(8);
+        String s = str == null ? "" : str.trim().toLowerCase(Locale.ROOT);
+        if (s.startsWith("https://")) s = s.substring(8);
+        else if (s.startsWith("http://")) s = s.substring(7);
+        int cut = s.length();
+        for (char c : new char[]{'/', '?', '#'}) {
+            int i = s.indexOf(c);
+            if (i >= 0 && i < cut) cut = i;
         }
-        if (lowerCase.startsWith("http://")) {
-            lowerCase = lowerCase.substring(7);
-        }
-        int indexOf = lowerCase.indexOf(47);
-        if (indexOf >= 0) {
-            lowerCase = lowerCase.substring(0, indexOf);
-        }
-        int indexOf2 = lowerCase.indexOf(58);
-        if (indexOf2 > 0) {
-            lowerCase = lowerCase.substring(0, indexOf2);
-        }
-        if (lowerCase.isEmpty() || lowerCase.contains(" ")) {
+        s = s.substring(0, cut);
+        if (s.isEmpty() || s.contains(" ") || s.contains("@")
+                || s.contains("%") || s.contains("_")) {
             return null;
         }
-        boolean startsWith = lowerCase.startsWith("*.");
-        if (startsWith) {
-            lowerCase = lowerCase.substring(2);
+        boolean wildcard = s.startsWith("*.");
+        if (wildcard) {
+            s = s.substring(2);
+        } else if (s.contains("*")) {
+            return null;
         }
-        try {
-            String ascii = IDN.toASCII(lowerCase);
-            if (ascii.matches("[a-z0-9-]+(\\.[a-z0-9-]+)*")) {
-                return startsWith ? "*." + ascii : ascii;
+        if (s.startsWith("[")) {
+            int close = s.indexOf(']');
+            if (close < 0) return null;
+            String rest = s.substring(close + 1);
+            if (!rest.isEmpty()
+                    && !(rest.startsWith(":") && validPort(rest.substring(1)))) {
+                return null;
             }
+            return wildcard ? null : canonicalIpv6(s.substring(1, close));
+        }
+        int firstColon = s.indexOf(':');
+        if (firstColon >= 0 && firstColon != s.lastIndexOf(':')) {
+            return wildcard ? null : canonicalIpv6(s);
+        }
+        if (firstColon > 0) {
+            if (!validPort(s.substring(firstColon + 1))) return null;
+            s = s.substring(0, firstColon);
+        } else if (firstColon == 0) {
             return null;
+        }
+        if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
+        if (s.isEmpty() || s.startsWith(".") || s.endsWith(".")
+                || s.contains("..") || s.length() > 253) {
+            return null;
+        }
+        if (s.equals("localhost")) {
+            return wildcard ? null : s;
+        }
+        String ascii;
+        try {
+            ascii = IDN.toASCII(s);
         } catch (Exception e) {
             return null;
         }
+        String[] labels = ascii.split("\\.", -1);
+        if (labels.length < 2) return null;
+        boolean allNumeric = true;
+        for (String label : labels) {
+            if (label.isEmpty() || label.length() > 63
+                    || label.startsWith("-") || label.endsWith("-")
+                    || !label.matches("[a-z0-9-]+")) {
+                return null;
+            }
+            if (!label.matches("[0-9]+")) allNumeric = false;
+        }
+        if (allNumeric) {
+            // Only a well-formed IPv4 literal; 1.2.3 / 999.1.1.1 /
+            // leading-zero forms are bad domains, not hosts.
+            return (!wildcard && isIpv4(ascii)) ? ascii : null;
+        }
+        String tld = labels[labels.length - 1];
+        if (tld.length() < 2 || tld.matches("[0-9]+")) return null;
+        return wildcard ? "*." + ascii : ascii;
+    }
+
+    static boolean validPort(String s) {
+        if (s == null || s.isEmpty() || s.length() > 5) return false;
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isDigit(s.charAt(i))) return false;
+        }
+        int port = Integer.parseInt(s);
+        return port >= 1 && port <= 65535;
+    }
+
+    static boolean isIpv4(String s) {
+        String[] parts = s.split("\\.", -1);
+        if (parts.length != 4) return false;
+        for (String part : parts) {
+            if (part.isEmpty() || part.length() > 3
+                    || (part.length() > 1 && part.startsWith("0"))
+                    || !part.matches("[0-9]+")
+                    || Integer.parseInt(part) > 255) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Strict IPv6 literal -> canonical compressed form, or null.
+     *  Manual parse: InetAddress.getByName would DNS-resolve some
+     *  malformed literals instead of rejecting them. */
+    static String canonicalIpv6(String s) {
+        if (s == null || !s.contains(":")) return null;
+        String[] halves = s.split("::", -1);
+        if (halves.length > 2) return null;
+        java.util.List<Integer> groups = new java.util.ArrayList<>();
+        if (halves.length == 2) {
+            java.util.List<Integer> head = parseIpv6Groups(halves[0], false);
+            java.util.List<Integer> tail = parseIpv6Groups(halves[1], true);
+            if (head == null || tail == null
+                    || head.size() + tail.size() > 7) {
+                return null;
+            }
+            groups.addAll(head);
+            for (int i = head.size() + tail.size(); i < 8; i++) groups.add(0);
+            groups.addAll(tail);
+        } else {
+            java.util.List<Integer> all = parseIpv6Groups(s, true);
+            if (all == null || all.size() != 8) return null;
+            groups.addAll(all);
+        }
+        int bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+        for (int i = 0; i < 8; i++) {
+            if (groups.get(i) == 0) {
+                if (curStart < 0) { curStart = i; curLen = 1; }
+                else curLen++;
+                if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+            } else {
+                curStart = -1; curLen = 0;
+            }
+        }
+        if (bestLen < 2) { bestStart = -1; bestLen = 0; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 8; i++) {
+            if (i == bestStart) {
+                sb.append("::");
+                i += bestLen - 1;
+                continue;
+            }
+            if (sb.length() > 0 && sb.charAt(sb.length() - 1) != ':') {
+                sb.append(':');
+            }
+            sb.append(Integer.toHexString(groups.get(i)));
+        }
+        if (sb.length() == 0) return "::";
+        return sb.toString();
+    }
+
+    /** Colon groups of one IPv6 side; a trailing dotted IPv4 counts
+     *  as two groups and is only allowed at the very end. */
+    static java.util.List<Integer> parseIpv6Groups(String s, boolean allowV4Tail) {
+        java.util.List<Integer> out = new java.util.ArrayList<>();
+        if (s.isEmpty()) return out;
+        String[] parts = s.split(":", -1);
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
+            if (part.contains(".")) {
+                if (!allowV4Tail || i != parts.length - 1 || !isIpv4(part)) {
+                    return null;
+                }
+                String[] octets = part.split("\\.", -1);
+                out.add((Integer.parseInt(octets[0]) << 8)
+                        | Integer.parseInt(octets[1]));
+                out.add((Integer.parseInt(octets[2]) << 8)
+                        | Integer.parseInt(octets[3]));
+            } else {
+                if (part.isEmpty() || part.length() > 4
+                        || !part.matches("[0-9a-f]+")) {
+                    return null;
+                }
+                out.add(Integer.parseInt(part, 16));
+            }
+        }
+        return out;
     }
 
     void addDomain(List<String> list, String str, String str2) {
@@ -11885,7 +13353,7 @@ public final class MainActivity extends Activity {
             }
         }
         if (i == 0) {
-            m574lambda$writeToUri$85$comyuezyucaptureMainActivity(str2 + "格式不对，填如 example.com 或 *.example.com");
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity(str2 + "格式不对，填如 example.com、*.example.com 或 ::1");
             return;
         }
         this.state.saveSettings();
@@ -11929,7 +13397,7 @@ public final class MainActivity extends Activity {
             c = 1;
         }
         col.addView(row);
-        final EditText input2 = this.ui.input(this, "域名，逗号分隔，支持 *.example.com", strArr[1]);
+        final EditText input2 = this.ui.input(this, "域名，逗号分隔，支持 *.example.com / IPv6", strArr[1]);
         input2.setMinLines(2);
         input2.setGravity(48);
         col.addView(input2);
@@ -11986,23 +13454,38 @@ public final class MainActivity extends Activity {
         }
         String sb2 = sb.toString();
         if (trim.isEmpty() || sb2.isEmpty()) {
-            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("名称和域名不能为空（域名如 example.com 或 *.example.com）");
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("名称和域名不能为空（域名如 example.com、*.example.com 或 ::1）");
             return;
-        }
-        if (i > 0) {
-            m574lambda$writeToUri$85$comyuezyucaptureMainActivity(i + " 个域名格式不对已跳过");
         }
         if (trim.equals("全部拦截") || trim.equals("全部绕行")) {
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("不能与内置配置档同名");
             return;
         }
-        if (str != null && !str.equals(trim)) {
-            settings.sslProfiles.remove(str);
+        final int skipped = i;
+        Runnable save = () -> saveSslProfile(trim, str, settings,
+                strArr[0], sb2, skipped, alertDialog);
+        if (!trim.equals(str) && settings.sslProfiles.containsKey(trim)) {
+            // Same-name create/rename used to silently overwrite the
+            // existing profile's domain list.
+            confirm("覆盖配置档", "已有同名配置档「" + trim
+                    + "」，保存将覆盖它的域名列表。继续？", save);
+            return;
         }
-        settings.sslProfiles.put(trim, new String[]{strArr[0], sb2});
+        save.run();
+    }
+
+    void saveSslProfile(String trim, String oldName,
+            Store.Settings settings, String mode, String domains,
+            int skipped, AlertDialog alertDialog) {
+        if (oldName != null && !oldName.equals(trim)) {
+            settings.sslProfiles.remove(oldName);
+        }
+        settings.sslProfiles.put(trim, new String[]{mode, domains});
         settings.sslProfile = trim;
         this.state.saveSettings();
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已保存并启用「" + trim + "」");
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(
+                "已保存并启用「" + trim + "」"
+                + (skipped > 0 ? "，" + skipped + " 个域名格式不对已跳过" : ""));
         renderSsl();
         alertDialog.dismiss();
     }
@@ -12110,7 +13593,7 @@ public final class MainActivity extends Activity {
 
     boolean validFolderName(String str) {
         String trim = str == null ? "" : str.trim();
-        return (trim.isEmpty() || trim.equals("全部") || trim.contains("\n")) ? false : true;
+        return (trim.isEmpty() || trim.equals("全部") || trim.contains("\n") || trim.contains("\r")) ? false : true;
     }
 
     void ensureApiFolder(String str) {
@@ -12136,7 +13619,8 @@ public final class MainActivity extends Activity {
     /*
         Code decompiled incorrectly, please refer to instructions dump.
     */
-    Record sendWs(String u,String headersText,String bodyText){
+    Record sendWs(String u,String headersText,String bodyText){return sendWs(u,headersText,bodyText,null);}
+    Record sendWs(String u,String headersText,String bodyText,byte[] rawBody){
         Record r=state.store.newRecord();
         r.method="WS";r.url=u;r.protocol="WebSocket";r.proxyProtocol="直连发送";
         r.appName="YuCapture";r.reqStart=System.currentTimeMillis();
@@ -12178,9 +13662,21 @@ public final class MainActivity extends Activity {
               .append("Upgrade: websocket\r\nConnection: Upgrade\r\n")
               .append("Sec-WebSocket-Key: ").append(key).append("\r\n")
               .append("Sec-WebSocket-Version: 13\r\n");
+            boolean hasAuth=false;
             for(String[] h:parseHeaders(headersText)){
                 if(h[0].matches(".*[\\r\\n:].*")||h[1].matches(".*[\\r\\n].*"))continue;
+                String hn=h[0].toLowerCase(java.util.Locale.ROOT);
+                // vc831:握手头去重,用户填的Host/Upgrade等不再与自动头重复
+                if(hn.equals("host")||hn.equals("upgrade")||hn.equals("connection")
+                        ||hn.startsWith("sec-websocket-"))continue;
+                if(hn.equals("authorization"))hasAuth=true;
                 hs.append(h[0]).append(": ").append(h[1]).append("\r\n");
+            }
+            if(!hasAuth&&uri.getRawUserInfo()!=null&&!uri.getRawUserInfo().isEmpty()){
+                String ui2=java.net.URLDecoder.decode(uri.getRawUserInfo(),"UTF-8");
+                hs.append("Authorization: Basic ")
+                  .append(java.util.Base64.getEncoder().encodeToString(
+                      ui2.getBytes(StandardCharsets.UTF_8))).append("\r\n");
             }
             hs.append("\r\n");
             r.reqHeaders=parseHeaders(headersText);
@@ -12193,9 +13689,25 @@ public final class MainActivity extends Activity {
             r.statusText=sl.length>2?sl[2]:"";
             r.respHeaders=resp.headers;r.respStart=System.currentTimeMillis();
             if(r.statusCode!=101)throw new IOException("握手失败 HTTP "+r.statusCode);
-            String msg=bodyText==null||bodyText.isEmpty()?"ping":bodyText;
-            r.reqBody=msg.getBytes(StandardCharsets.UTF_8);
-            out.write(Ws.buildFrame(1,r.reqBody,true));out.flush();
+            // vc831:校验 Sec-WebSocket-Accept,防非WS端点误报已连接
+            String expectAccept=java.util.Base64.getEncoder().encodeToString(
+                java.security.MessageDigest.getInstance("SHA-1").digest(
+                    (key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                        .getBytes(StandardCharsets.ISO_8859_1)));
+            String gotAccept=resp.header("Sec-WebSocket-Accept");
+            if(gotAccept==null||!expectAccept.equals(gotAccept.trim()))
+                throw new IOException("握手失败: Sec-WebSocket-Accept 不匹配");
+            // vc850: unedited binary body goes out as a binary frame
+            // with the original bytes, not the lossy text decode.
+            byte[] wsRaw=validRawBody(bodyText,rawBody);
+            if(wsRaw!=null){
+                r.reqBody=wsRaw;
+                out.write(Ws.buildFrame(2,r.reqBody,true));out.flush();
+            }else{
+                String msg=bodyText==null||bodyText.isEmpty()?"ping":bodyText;
+                r.reqBody=msg.getBytes(StandardCharsets.UTF_8);
+                out.write(Ws.buildFrame(1,r.reqBody,true));out.flush();
+            }
             r.reqEnd=System.currentTimeMillis();
             StringBuilder frames=new StringBuilder();
             try{
@@ -12220,39 +13732,118 @@ public final class MainActivity extends Activity {
         return r;
     }
 
+    // Batch E H1: params editor text is the decoded query, one
+    // pair per line. Characters that would break the line format
+    // stay percent-escaped in the text (%25 %3D %26 %23 and
+    // leading/trailing %20) so text -> URL is lossless: flag
+    // params (no '='), encoded '='/'&' in keys/values, ';'
+    // separators inside values and edge spaces all survive.
+    // The fragment is never part of the params text.
+    static String escapeParamText(String decoded) {
+        String t = decoded.replace("%", "%25")
+                .replace("=", "%3D").replace("&", "%26")
+                .replace("#", "%23")
+                .replace("\n", "%0A").replace("\r", "%0D");
+        int lead = 0;
+        while (lead < t.length() && t.charAt(lead) == ' ') lead++;
+        int trail = t.length();
+        while (trail > lead && t.charAt(trail - 1) == ' ') trail--;
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < lead; k++) sb.append("%20");
+        sb.append(t, lead, trail);
+        for (int k = trail; k < t.length(); k++) sb.append("%20");
+        return sb.toString();
+    }
+
+    static String unescapeParamText(String text) {
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < text.length(); k++) {
+            char ch = text.charAt(k);
+            if (ch == '%' && k + 2 < text.length()) {
+                String code = text.substring(k + 1, k + 3)
+                        .toUpperCase(Locale.ROOT);
+                String rep = null;
+                if (code.equals("25")) rep = "%";
+                else if (code.equals("3D")) rep = "=";
+                else if (code.equals("26")) rep = "&";
+                else if (code.equals("23")) rep = "#";
+                else if (code.equals("20")) rep = " ";
+                else if (code.equals("0A")) rep = "\n";
+                else if (code.equals("0D")) rep = "\r";
+                if (rep != null) {
+                    sb.append(rep);
+                    k += 2;
+                    continue;
+                }
+            }
+            sb.append(ch);
+        }
+        return sb.toString();
+    }
+
+    static String decodeParamPart(String raw) {
+        try {
+            return URLDecoder.decode(raw, "UTF-8");
+        } catch (Exception e) {
+            return raw;
+        }
+    }
+
+    static String encodeParamPart(String decoded, boolean isKey) {
+        try {
+            String enc = URLEncoder.encode(decoded, "UTF-8")
+                    .replace("+", "%20").replace("%3B", ";");
+            if (!isKey) enc = enc.replace("%3D", "=");
+            return enc;
+        } catch (Exception e) {
+            return decoded;
+        }
+    }
+
     String queryParamsText(String str) {
-        int indexOf = str.indexOf(63);
-        if (indexOf < 0 || indexOf == str.length() - 1) {
+        if (str == null) return "";
+        String noFrag = str;
+        int hash = noFrag.indexOf(35);
+        if (hash >= 0) noFrag = noFrag.substring(0, hash);
+        int indexOf = noFrag.indexOf(63);
+        if (indexOf < 0 || indexOf == noFrag.length() - 1) {
             return "";
         }
         StringBuilder sb = new StringBuilder();
-        for (String str2 : str.substring(indexOf + 1).split("&")) {
-            int indexOf2 = str2.indexOf(61);
-            if (indexOf2 >= 0) {
-                try {
-                    sb.append(URLDecoder.decode(str2.substring(0, indexOf2), "UTF-8")).append('=').append(URLDecoder.decode(str2.substring(indexOf2 + 1), "UTF-8")).append('\n');
-                } catch (Exception e) {
-                    sb.append(str2).append('\n');
-                }
+        for (String pair : noFrag.substring(indexOf + 1).split("&", -1)) {
+            if (pair.isEmpty()) continue;
+            int eq = pair.indexOf(61);
+            if (sb.length() > 0) sb.append('\n');
+            if (eq >= 0) {
+                sb.append(escapeParamText(decodeParamPart(
+                        pair.substring(0, eq))));
+                sb.append('=');
+                // Value: '=' is safe raw in the text (split at the
+                // first '='), keep it readable; other escapes apply.
+                sb.append(escapeParamText(decodeParamPart(
+                        pair.substring(eq + 1))).replace("%3D", "="));
             } else {
-                sb.append(str2).append('\n');
+                sb.append(escapeParamText(decodeParamPart(pair)));
             }
         }
-        return sb.toString().trim();
+        return sb.toString();
     }
 
     String applyEnvVars(String str) {
-        String string = this.state.prefs().getString("apiEnv", "");
-        if (str == null || string.isEmpty()) {
+        if (this.state == null) return str == null ? "" : str;
+        return EnvVars.apply(str, this.state.prefs().getString("apiEnv", ""));
+    }
+
+    // Badge/display path only: an unexpandable env var (cycle /
+    // oversize, IllegalStateException from EnvVars) must not crash
+    // rendering; show the raw text. The send path uses
+    // applyEnvVars() and aborts instead of sending raw {{...}}.
+    String applyEnvVarsOrRaw(String str) {
+        try {
+            return applyEnvVars(str);
+        } catch (IllegalStateException e) {
             return str == null ? "" : str;
         }
-        for (String str2 : string.split("\n")) {
-            int indexOf = str2.indexOf(61);
-            if (indexOf >= 0) {
-                str = str.replace("{{" + str2.substring(0, indexOf).trim() + "}}", str2.substring(indexOf + 1).trim());
-            }
-        }
-        return str;
     }
 
     String[] prepareApiSend(String str, String str2, String str3) {
@@ -12323,19 +13914,17 @@ public final class MainActivity extends Activity {
             i2 = 0;
         }
         String str8 = this.apiAuthType;
-        String str9 = this.apiAuthVal;
+        // Own auth value expands {{vars}} too (only the inherited
+        // branch did before, so Bearer {{token}} sent literally).
+        String str9 = applyEnvVars(this.apiAuthVal == null ? "" : this.apiAuthVal);
         if (this.apiAuthType.equals("继承")) {
-            Iterator<Store.ApiItem> it = loadApiItemsCached().iterator();
-            while (true) {
-                if (!it.hasNext()) {
-                    break;
-                }
-                Store.ApiItem next = it.next();
-                if (next.folder.equals(this.apiFolder) && next.authType != null && !next.authType.equals("继承") && !next.authType.equals("无") && !next.authValLocked && next.authVal != null && !next.authVal.trim().isEmpty()) {
-                    str8 = next.authType;
-                    str9 = next.authVal;
-                    break;
-                }
+            // M1: UI promises the most recently saved auth in the
+            // folder; list order is not save order after imports.
+            Store.ApiItem inherited = inheritedAuthItem(
+                    loadApiItemsCached(), this.apiFolder);
+            if (inherited != null) {
+                str8 = inherited.authType;
+                str9 = applyEnvVars(inherited.authVal);
             }
         }
         if (!str9.trim().isEmpty()) {
@@ -12371,7 +13960,11 @@ public final class MainActivity extends Activity {
         }
         if (this.apiUseCookie) {
             String headerFor = CookieJar.parse(this.state.prefs().getString("apiCookieJar", "")).headerFor(applyEnvVars, System.currentTimeMillis());
-            if (!headerFor.isEmpty() && !applyEnvVars2.toLowerCase(Locale.ROOT).contains("cookie:")) {
+            boolean hasCookieLine = false;
+            for (String hl : applyEnvVars2.split("\n"))
+                if (hl.trim().toLowerCase(Locale.ROOT).startsWith("cookie:"))
+                    hasCookieLine = true;
+            if (!headerFor.isEmpty() && !hasCookieLine) {
                 if (applyEnvVars2.isEmpty()) {
                     append = new StringBuilder();
                     str4 = "Cookie: ";
@@ -12391,10 +13984,12 @@ public final class MainActivity extends Activity {
     }
 
     void saveResponseCookies(Record record) {
+        if (record == null || record.respHeaders == null) return;
         CookieJar parse = CookieJar.parse(this.state.prefs().getString("apiCookieJar", ""));
         boolean z = false;
         for (String[] strArr : record.respHeaders) {
-            if (strArr[0].equalsIgnoreCase("Set-Cookie")) {
+            if (strArr != null && strArr.length >= 2 && strArr[0] != null
+                    && strArr[0].equalsIgnoreCase("Set-Cookie")) {
                 z |= parse.addSetCookie(record.url, strArr[1], System.currentTimeMillis());
             }
         }
@@ -12404,32 +13999,54 @@ public final class MainActivity extends Activity {
     }
 
     String applyParamsToUrl(String str, String str2) {
-        int indexOf;
-        int indexOf2 = str.indexOf(63);
-        if (indexOf2 >= 0) {
-            str = str.substring(0, indexOf2);
+        // Batch E H1: keep the fragment, keep flag params (line
+        // without '='), do not trim values (edge spaces are data,
+        // shown as %20 in the text), '#' lines stay disabled.
+        String fragment = "";
+        String base = str == null ? "" : str;
+        int hash = base.indexOf(35);
+        if (hash >= 0) {
+            fragment = base.substring(hash);
+            base = base.substring(0, hash);
         }
-        int indexOf3 = str.indexOf(35);
-        if (indexOf3 >= 0) {
-            str = str.substring(0, indexOf3);
-        }
+        int q = base.indexOf(63);
+        if (q >= 0) base = base.substring(0, q);
         StringBuilder sb = new StringBuilder();
-        for (String str3 : str2.split("\n")) {
-            String trim = str3.trim();
-            if (!trim.isEmpty() && !trim.startsWith("#") && (indexOf = trim.indexOf(61)) >= 0) {
-                if (sb.length() > 0) {
-                    sb.append('&');
+        if (str2 != null) {
+            for (String line : str2.split("\n", -1)) {
+                String raw = line.endsWith("\r")
+                        ? line.substring(0, line.length() - 1) : line;
+                String trimmed = raw.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    continue;
                 }
-                try {
-                    sb.append(URLEncoder.encode(trim.substring(0, indexOf).trim(), "UTF-8")).append('=').append(URLEncoder.encode(trim.substring(indexOf + 1).trim(), "UTF-8"));
-                } catch (Exception e) {
+                // Leading indentation is not part of the key; the
+                // rest of the line is taken verbatim.
+                int startAt = 0;
+                while (startAt < raw.length()
+                        && (raw.charAt(startAt) == ' '
+                        || raw.charAt(startAt) == '\t')) startAt++;
+                String content = raw.substring(startAt);
+                int eq = content.indexOf(61);
+                if (sb.length() > 0) sb.append('&');
+                if (eq >= 0) {
+                    sb.append(encodeParamPart(unescapeParamText(
+                            content.substring(0, eq)), true));
+                    sb.append('=');
+                    sb.append(encodeParamPart(unescapeParamText(
+                            content.substring(eq + 1)), false));
+                } else {
+                    sb.append(encodeParamPart(
+                            unescapeParamText(content), true));
                 }
             }
         }
-        return sb.length() > 0 ? str + "?" + ((Object) sb) : str;
+        return sb.length() > 0
+                ? base + "?" + sb + fragment : base + fragment;
     }
 
     void renderApi() {
+        this.apiTab = normalizeApiTab(this.apiTab);
         HashMap hashMap = null;
         LinearLayout linearLayout;
         String str;
@@ -12468,6 +14085,7 @@ public final class MainActivity extends Activity {
             methodBtn.setOnClickListener(new View.OnClickListener() {
                 @Override // android.view.View.OnClickListener
                 public void onClick(View view) {
+                    if (apiWsEffective()) return;
                     final String[] items = new String[arrayList.size() + 1];
                     for (int i7 = 0; i7 < arrayList.size(); i7++) items[i7] = arrayList.get(i7);
                     items[arrayList.size()] = "\u81ea\u5b9a\u4e49\u2026";
@@ -12475,6 +14093,7 @@ public final class MainActivity extends Activity {
                             if (i8 < arrayList.size()) {
                                 capMethod[0] = items[i8];
                                 MainActivity.this.apiDraftMethod = items[i8];
+                                MainActivity.this.scheduleDraftPersist();
                                 methodBtn.setText(items[i8] + "  \u25be");
                             } else {
                                 final EditText custom = MainActivity.this.ui.input(MainActivity.this, "\u5982 PROPFIND", MainActivity.this.apiDraftMethod);
@@ -12488,6 +14107,7 @@ public final class MainActivity extends Activity {
                                             if (!m.isEmpty()) {
                                                 capMethod[0] = m;
                                                 MainActivity.this.apiDraftMethod = m;
+                                                MainActivity.this.scheduleDraftPersist();
                                                 methodBtn.setText(m + "  \u25be");
                                             }
                                         }
@@ -12517,6 +14137,8 @@ public final class MainActivity extends Activity {
             @Override // android.text.TextWatcher
             public void afterTextChanged(Editable editable) {
                 MainActivity.this.apiDraftUrl = editable.toString();
+                MainActivity.this.scheduleDraftPersist();
+                MainActivity.this.refreshApiHeaderBadges();
             }
         });
         input.setBackground(null);
@@ -12538,6 +14160,7 @@ public final class MainActivity extends Activity {
             linearLayout4.setOrientation(0);
             final HorizontalScrollView horizontalScrollView2 = new HorizontalScrollView(this);
             horizontalScrollView2.setHorizontalScrollBarEnabled(false);
+        horizontalScrollView2.setHorizontalFadingEdgeEnabled(true);horizontalScrollView2.setFadingEdgeLength(this.ui.dp(this, 24.0f));
             horizontalScrollView2.addView(linearLayout4);
             final Runnable runnable = new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda22
                 @Override // java.lang.Runnable
@@ -12565,7 +14188,7 @@ public final class MainActivity extends Activity {
         int i3 = 8;
         col.addView(space(8));
         LinearLayout row2 = this.ui.row(this);
-        final String[] strArr5 = {"消息", "参数", "请求头", "文档", "设置", "授权", "预设", "脚本"};
+        final String[] strArr5 = {"参数", "请求体", "请求头", "授权", "文档", "设置", "预设", "脚本"};
         HashMap hashMap4 = new HashMap();
         HashMap hashMap5 = new HashMap();
         int i4 = 0;
@@ -12576,7 +14199,7 @@ public final class MainActivity extends Activity {
             HashMap hashMap6 = hashMap5;
             HashMap hashMap7 = hashMap4;
             LinearLayout linearLayout5 = row2;
-            TextView tv = this.ui.tv(this, str7, 15.0f, str7.equals(this.apiTab) ? this.ui.text : this.ui.sub, str7.equals(this.apiTab));
+            TextView tv = this.ui.tv(this, str7.equals("请求体") ? apiBodyTabLabel() : str7, 15.0f, str7.equals(this.apiTab) ? this.ui.text : this.ui.sub, str7.equals(this.apiTab));
             tv.setGravity(17);
             tv.setSingleLine(true);
             tv.setPadding(this.ui.dp(this, 14.0f), this.ui.dp(this, 10.0f), this.ui.dp(this, 14.0f), this.ui.dp(this, 8.0f));
@@ -12600,6 +14223,7 @@ public final class MainActivity extends Activity {
         HashMap hashMap10 = hashMap8;
         HorizontalScrollView horizontalScrollView3 = new HorizontalScrollView(this);
         horizontalScrollView3.setHorizontalScrollBarEnabled(false);
+        horizontalScrollView3.setHorizontalFadingEdgeEnabled(true);horizontalScrollView3.setFadingEdgeLength(this.ui.dp(this, 24.0f));
         horizontalScrollView3.addView(row2);
         col.addView(horizontalScrollView3);
         col.addView(space(8));
@@ -12619,7 +14243,13 @@ public final class MainActivity extends Activity {
             @Override // android.text.TextWatcher
             public void afterTextChanged(Editable editable) {
                 MainActivity.this.apiDraftParams = editable.toString();
-                MainActivity.this.apiParamsDirty = true;
+                // Batch E H1: only user typing marks dirty; the
+                // tab-switch refresh setText is suppressed so
+                // merely viewing 参数 never rewrites the URL.
+                if (!MainActivity.this.apiParamsSuppress) {
+                    MainActivity.this.apiParamsDirty = true;
+                    MainActivity.this.scheduleDraftPersist();
+                }
             }
         });
         LinearLayout col4 = this.ui.col(this);
@@ -12743,6 +14373,8 @@ public final class MainActivity extends Activity {
             @Override // android.text.TextWatcher
             public void afterTextChanged(Editable editable) {
                 MainActivity.this.apiDraftScript = editable.toString();
+                MainActivity.this.scheduleDraftPersist();
+                MainActivity.this.refreshApiHeaderBadges();
             }
         });
         col6.addView(input3);
@@ -12781,6 +14413,11 @@ public final class MainActivity extends Activity {
                 @Override // android.text.TextWatcher
                 public void afterTextChanged(Editable editable) {
                     MainActivity.this.apiAuthVal = editable.toString();
+                    if (!MainActivity.this.apiAuthVal.isEmpty()) {
+                        MainActivity.this.apiDraftAuthCipher = "";
+                    }
+                    MainActivity.this.scheduleDraftPersist();
+                    MainActivity.this.refreshApiHeaderBadges();
                 }
             });
             col7.addView(input4);
@@ -12811,6 +14448,7 @@ public final class MainActivity extends Activity {
             @Override // android.text.TextWatcher
             public void afterTextChanged(Editable editable) {
                 MainActivity.this.apiDoc = editable.toString();
+                MainActivity.this.scheduleDraftPersist();
             }
         });
         final TextView chipView3 = this.ui.chipView(this, "预览", false);
@@ -12899,12 +14537,12 @@ public final class MainActivity extends Activity {
         final LinearLayout col10 = this.ui.col(this);
         LinearLayout row6 = this.ui.row(this);
         row6.setPadding(this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f));
-        TextView tv9 = this.ui.tv(this, "已隐藏6项", 13.5f, this.ui.sub, false);
+        final TextView tv9 = this.ui.tv(this, "已隐藏0项", 13.5f, this.ui.sub, false);
         tv9.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
         row6.addView(tv9);
         final IconView iconView2 = new IconView(this, "eye", this.ui.sub, 20.0f);
         row6.addView(iconView2);
-        final TextView tv10 = this.ui.tv(this, "Host（自动）\nContent-Length（自动）\nConnection: close\nAccept-Encoding: gzip, deflate\nUser-Agent: YuCapture/0.1.0\nAccept: */*", 13.0f, this.ui.sub, false);
+        final TextView tv10 = this.ui.tv(this, "", 13.0f, this.ui.sub, false);
         char c2 = '\b';
         tv10.setVisibility(8);
         row6.setClickable(true);
@@ -12984,6 +14622,7 @@ public final class MainActivity extends Activity {
         final LinearLayout linearLayout8 = linearLayout7;
         col.addView(col10);
         final EditText input6 = this.ui.input(this, "请求头（每行 名: 值）", this.apiDraftHeaders);
+        this.apiHeaderInput = input6;
         input6.setMinLines(3);
         input6.setGravity(48);
         input6.addTextChangedListener(new TextWatcher() { // from class: com.yuez.yucapture.MainActivity.17
@@ -12998,11 +14637,13 @@ public final class MainActivity extends Activity {
             @Override // android.text.TextWatcher
             public void afterTextChanged(Editable editable) {
                 MainActivity.this.apiDraftHeaders = editable.toString();
+                MainActivity.this.scheduleDraftPersist();
+                MainActivity.this.refreshApiHeaderBadges();
             }
         });
         col.addView(input6);
         final LinearLayout col11 = this.ui.col(this);
-        TextView tv13 = this.ui.tv(this, "数据类型  Text  ▾", 13.5f, this.ui.sub, false);
+        final TextView tv13 = this.ui.tv(this, "数据类型  " + apiBodyTypeLabel() + "  ▾", 13.5f, this.ui.sub, false);
         tv13.setClickable(true);
         tv13.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda19
             @Override // android.view.View.OnClickListener
@@ -13013,10 +14654,10 @@ public final class MainActivity extends Activity {
         tv13.setPadding(this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 4.0f), this.ui.dp(this, 4.0f));
         col11.addView(tv13);
         if (this.apiDraftBody.isEmpty()) {
-            col11.addView(this.ui.tv(this, "编辑区（请求体/消息内容）", 13.0f, this.ui.sub, false));
+            col11.addView(this.ui.tv(this, apiWsEffective() ? "编辑区（消息内容）" : "编辑区（请求体）", 13.0f, this.ui.sub, false));
         }
         col.addView(col11);
-        final EditText input7 = this.ui.input(this, this.apiWsMode ? "消息内容（发送的文本帧）" : "请求体（POST/PUT 时）", this.apiDraftBody);
+        final EditText input7 = this.ui.input(this, apiWsEffective() ? "消息内容（发送的文本帧）" : "请求体（POST/PUT 时）", this.apiDraftBody);
         input7.setMinLines(3);
         input7.setGravity(48);
         input7.addTextChangedListener(new TextWatcher() { // from class: com.yuez.yucapture.MainActivity.18
@@ -13031,10 +14672,52 @@ public final class MainActivity extends Activity {
             @Override // android.text.TextWatcher
             public void afterTextChanged(Editable editable) {
                 MainActivity.this.apiDraftBody = editable.toString();
+                // vc850: editing the body text drops the original
+                // binary bytes; unedited text keeps them for sending.
+                MainActivity.this.apiDraftBodyBytes = validRawBody(
+                        MainActivity.this.apiDraftBody,
+                        MainActivity.this.apiDraftBodyBytes);
+                MainActivity.this.scheduleDraftPersist();
+                MainActivity.this.refreshApiHeaderBadges();
             }
         });
         col.addView(input7);
         col.addView(space(10));
+        // Badge + hidden list refresh from the one effectiveApiHeaders()
+        // source; every watcher that can change the sent headers
+        // (URL/headers/body/script/auth/cookie switch/header checkbox)
+        // calls refreshApiHeaderBadges(), so the green count is live.
+        final HashMap badgeTabs = hashMap;
+        this.apiHeaderBadgeRefresh = new Runnable() {
+            @Override
+            public void run() {
+                List<String[]> eff = effectiveApiHeaders();
+                int hidden = 0;
+                StringBuilder sb = new StringBuilder();
+                for (String[] h : eff) {
+                    if (!h[2].isEmpty()) {
+                        hidden++;
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(h[0]).append(": ").append(h[1])
+                                .append("（").append(h[2]).append("）");
+                    }
+                }
+                tv9.setText("已隐藏" + hidden + "项");
+                tv10.setText(sb.length() == 0 ? "（无）" : sb.toString());
+                TextView bodyTv = (TextView) badgeTabs.get("请求体");
+                if (bodyTv != null) bodyTv.setText(apiBodyTabLabel());
+                TextView hdrTv = (TextView) badgeTabs.get("请求头");
+                if (hdrTv != null) {
+                    String num = "(" + eff.size() + ")";
+                    SpannableString sp = new SpannableString("请求头" + num);
+                    sp.setSpan(new ForegroundColorSpan(ui.good), 3, 3 + num.length(), 33);
+                    hdrTv.setText(sp);
+                }
+                input7.setHint(apiWsEffective() ? "消息内容（发送的文本帧）" : "请求体（POST/PUT 时）");
+                tv13.setText("数据类型  " + apiBodyTypeLabel() + "  ▾");
+                methodBtn.setText((apiWsEffective() ? "WS" : apiDraftMethod) + "  \u25be");
+            }
+        };
         final HashMap capHashMap = hashMap;
         final Runnable runnable2 = new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda20
             @Override // java.lang.Runnable
@@ -13053,7 +14736,7 @@ public final class MainActivity extends Activity {
         }
         runnable2.run();
         final Button button2 = this.ui.button(this, "发送请求", true);
-        final TextView tv14 = this.ui.tv(this, "", 13.0f, this.ui.sub, false);
+        final TextView tv14 = this.ui.tv(this, this.apiLastResponse.isEmpty() ? "发送后响应显示在这里" : this.apiLastResponse, 13.0f, this.ui.sub, false);
         tv14.setPadding(0, this.ui.dp(this, 12.0f), 0, 0);
         tv14.setTextIsSelectable(true);
         button2.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda23
@@ -13083,16 +14766,25 @@ public final class MainActivity extends Activity {
         col.addView(button3);
         // Reqable bottom bar: request / response jump.
         LinearLayout reqRespBar = this.ui.row(this);
-        TextView reqJump = this.ui.tv(this, "\u2191 \u8bf7\u6c42", 15.0f, this.ui.accent, true);
+        TextView reqJump = this.ui.tv(this, "\u2191 \u8bf7\u6c42", 15.0f, this.ui.accentText, true);
         reqJump.setGravity(17); reqJump.setPadding(0,this.ui.dp(this,12.0f),0,this.ui.dp(this,12.0f));
         reqJump.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1.0f)); reqJump.setClickable(true);
         reqJump.setOnClickListener(v->{ if(this.currentScaffoldScroll!=null)this.currentScaffoldScroll.smoothScrollTo(0,0); });
+        // vc831 batch1遗留:跳转栏定位用窗口坐标差,getTop()只是父容器内偏移,
+        // 响应区嵌在编辑器列里时跳错位置。
         TextView respJump = this.ui.tv(this, "\u2193 \u54cd\u5e94", 15.0f, this.ui.sub, false);
         respJump.setGravity(17); respJump.setPadding(0,this.ui.dp(this,12.0f),0,this.ui.dp(this,12.0f));
         respJump.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1.0f)); respJump.setClickable(true);
         respJump.setOnClickListener(v->{
-            if(tv14.getText().length()==0){showNotice("\u5c1a\u672a\u53d1\u9001\uff0c\u65e0\u54cd\u5e94");return;}
-            if(this.currentScaffoldScroll!=null)this.currentScaffoldScroll.smoothScrollTo(0,tv14.getTop());
+            if(tv14.getText().length()==0||tv14.getText().toString().equals("发送后响应显示在这里")){showNotice("\u5c1a\u672a\u53d1\u9001\uff0c\u65e0\u54cd\u5e94");return;}
+            if(this.currentScaffoldScroll!=null){
+                int[] svLoc=new int[2], tvLoc=new int[2];
+                this.currentScaffoldScroll.getLocationInWindow(svLoc);
+                tv14.getLocationInWindow(tvLoc);
+                int target=this.currentScaffoldScroll.getScrollY()+(tvLoc[1]-svLoc[1])
+                        -this.ui.dp(this,8.0f);
+                this.currentScaffoldScroll.smoothScrollTo(0,Math.max(0,target));
+            }
         });
         reqRespBar.addView(reqJump); reqRespBar.addView(respJump);
         col.addView(space(8)); col.addView(this.ui.hairline(this)); col.addView(reqRespBar);
@@ -13135,8 +14827,14 @@ public final class MainActivity extends Activity {
             }
             linearLayout.addView(col);
             boolean z3 = false;
+            int shownRows = 0, folderTotal = 0;
             for (final Store.ApiItem apiItem2 : loadApiItemsCached) {
-                if (apiItem2.folder.equals(this.apiFolder)) {
+                if (apiItem2.folder != null && apiItem2.folder.equals(this.apiFolder)) {
+                    folderTotal++;
+                    // Building a swipe row per item freezes the page on
+                    // large imported collections; cap rendered rows.
+                    if (shownRows >= 300) { z3 = true; continue; }
+                    shownRows++;
                     final View menuRow = this.ui.menuRow(this, "code", apiItem2.name, "", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda29
                         @Override // java.lang.Runnable
                         public final void run() {
@@ -13159,6 +14857,11 @@ public final class MainActivity extends Activity {
                     linearLayout.addView(this.ui.hairline(this));
                     z3 = true;
                 }
+            }
+            if (folderTotal > shownRows) {
+                TextView capNote = this.ui.tv(this, "共 " + folderTotal + " 条，仅显示前 " + shownRows + " 条", 12.0f, this.ui.sub, false);
+                capNote.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 12.0f));
+                linearLayout.addView(capNote);
             }
             if (!z3 && !this.apiComposerOpen) {
                 TextView tv15 = this.ui.tv(this, "此集合还没有请求\n点右上 + 新建，或从抓包记录长按「添加到集合」", 13.5f, this.ui.sub, false);
@@ -13192,7 +14895,7 @@ public final class MainActivity extends Activity {
             tv16.setGravity(17);
             tv16.setPadding(0, this.ui.dp(this, 14.0f), 0, this.ui.dp(this, 18.0f));
             linearLayout.addView(tv16);
-            TextView tv17 = this.ui.tv(this, "新建集合", 15.0f, this.ui.accent, false);
+            TextView tv17 = this.ui.tv(this, "新建集合", 15.0f, this.ui.accentText, false);
             tv17.setGravity(17);
             tv17.setBackground(this.ui.round(this, 0, this.ui.accent, 6.0f));
             tv17.setPadding(this.ui.dp(this, 28.0f), this.ui.dp(this, 10.0f), this.ui.dp(this, 28.0f), this.ui.dp(this, 10.0f));
@@ -13315,31 +15018,15 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderApi$412$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m201lambda$renderApi$412$comyuezyucaptureMainActivity(EditText editText, EditText editText2, View view) {
-        int indexOf;
-        String trim = editText.getText().toString().trim();
-        int indexOf2 = trim.indexOf(63);
-        if (indexOf2 >= 0) {
-            trim = trim.substring(0, indexOf2);
-        }
-        StringBuilder sb = new StringBuilder();
-        for (String str : editText2.getText().toString().split("\n")) {
-            String trim2 = str.trim();
-            if (!trim2.isEmpty() && !trim2.startsWith("#") && (indexOf = trim2.indexOf(61)) >= 0) {
-                if (sb.length() > 0) {
-                    sb.append('&');
-                }
-                try {
-                    sb.append(URLEncoder.encode(trim2.substring(0, indexOf).trim(), "UTF-8")).append('=').append(URLEncoder.encode(trim2.substring(indexOf + 1).trim(), "UTF-8"));
-                } catch (Exception e) {
-                }
-            }
-        }
-        if (sb.length() > 0) {
-            trim = trim + "?" + ((Object) sb);
-        }
+        // Batch E H1: same lossless merge as send/save (the old
+        // inline copy dropped flags/fragment/edge spaces).
+        String trim = applyParamsToUrl(editText.getText().toString().trim(),
+                editText2.getText().toString());
         editText.setText(trim);
         this.apiDraftUrl = trim;
         this.apiParamsDirty = false;
+        this.apiDraftParams = null;
+        flushDraftPersist();
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity("参数已应用到 URL");
     }
 
@@ -13352,6 +15039,7 @@ public final class MainActivity extends Activity {
             return;
         }
         this.apiDraftHeaders = str.isEmpty() ? strArr[1] : str + "\n" + strArr[1];
+        scheduleDraftPersist();
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已添加预设头 " + substring + "（请求头页签查看）");
         renderApi();
     }
@@ -13468,6 +15156,7 @@ public final class MainActivity extends Activity {
     /* synthetic */ void m213lambda$renderApi$424$comyuezyucaptureMainActivity(Boolean bool) {
         this.apiUseCookie = bool.booleanValue();
         syncDraftToTab();
+        refreshApiHeaderBadges();
     }
 
     static /* synthetic */ void lambda$renderApi$425(TextView textView, IconView iconView, View view) {
@@ -13495,6 +15184,12 @@ public final class MainActivity extends Activity {
             }
         }
         this.apiDraftHeaders = sb.toString();
+        // Keep the edit box in sync with the checkbox, not just badge.
+        if (this.apiHeaderInput != null
+                && !this.apiHeaderInput.getText().toString().equals(this.apiDraftHeaders)) {
+            this.apiHeaderInput.setText(this.apiDraftHeaders);
+        }
+        refreshApiHeaderBadges();
     }
 
     /* renamed from: lambda$renderApi$427$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -13509,6 +15204,7 @@ public final class MainActivity extends Activity {
             }
         }
         this.apiDraftHeaders = sb.toString();
+        scheduleDraftPersist();
         renderApi();
     }
 
@@ -13538,15 +15234,17 @@ public final class MainActivity extends Activity {
             sb.append("Content-Type: ").append(strArr[i]);
         }
         this.apiDraftHeaders = sb.toString();
+        scheduleDraftPersist();
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity("数据类型已设为" + strArr2[i]);
         renderApi();
     }
 
     /* renamed from: lambda$renderApi$430$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m218lambda$renderApi$430$comyuezyucaptureMainActivity(LinearLayout linearLayout, EditText editText, LinearLayout linearLayout2, EditText editText2, LinearLayout linearLayout3, LinearLayout linearLayout4, LinearLayout linearLayout5, LinearLayout linearLayout6, LinearLayout linearLayout7, LinearLayout linearLayout8, String[] strArr, Map map, Map map2, EditText editText3, EditText editText4) {
+        this.apiTab = normalizeApiTab(this.apiTab);
         linearLayout.setVisibility(this.apiTab.equals("参数") ? 0 : 8);
-        editText.setVisibility(this.apiTab.equals("消息") ? 0 : 8);
-        linearLayout2.setVisibility(this.apiTab.equals("消息") ? 0 : 8);
+        editText.setVisibility(this.apiTab.equals("请求体") ? 0 : 8);
+        linearLayout2.setVisibility(this.apiTab.equals("请求体") ? 0 : 8);
         editText2.setVisibility(this.apiTab.equals("请求头") ? 0 : 8);
         linearLayout3.setVisibility(this.apiTab.equals("请求头") ? 0 : 8);
         linearLayout4.setVisibility(this.apiTab.equals("预设") ? 0 : 8);
@@ -13554,18 +15252,25 @@ public final class MainActivity extends Activity {
         linearLayout6.setVisibility(this.apiTab.equals("授权") ? 0 : 8);
         linearLayout7.setVisibility(this.apiTab.equals("文档") ? 0 : 8);
         linearLayout8.setVisibility(this.apiTab.equals("设置") ? 0 : 8);
-        int size = parseHeaders(this.apiDraftHeaders).size();
         for (String str : strArr) {
             TextView textView = (TextView) map.get(str);
-            textView.setText(str.equals("请求头") ? "请求头(" + size + ")" : str);
+            if (!str.equals("请求头") && !str.equals("请求体")) textView.setText(str);
             textView.setTextColor(str.equals(this.apiTab) ? this.ui.text : this.ui.sub);
             ((View) map2.get(str)).setBackgroundColor(str.equals(this.apiTab) ? this.ui.accent : 0);
         }
+        // 请求头 green count + 请求体/消息 label + hidden list, same source.
+        refreshApiHeaderBadges();
         if (this.apiTab.equals("请求头")) {
             editText2.setText(this.apiDraftHeaders);
         }
         if (this.apiTab.equals("参数") && !this.apiParamsDirty) {
-            editText3.setText(queryParamsText(editText4.getText().toString()));
+            this.apiParamsSuppress = true;
+            try {
+                editText3.setText(queryParamsText(editText4.getText().toString()));
+            } finally {
+                this.apiParamsSuppress = false;
+            }
+            this.apiDraftParams = editText3.getText().toString();
         }
     }
 
@@ -13583,40 +15288,65 @@ public final class MainActivity extends Activity {
             editText.setText(trim);
             this.apiDraftUrl = trim;
             this.apiParamsDirty = false;
+            this.apiDraftParams = null;
+            flushDraftPersist();
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("参数已合并到 URL 后发送");
         }
-        if (this.apiWsMode || trim.startsWith("ws://") || trim.startsWith("wss://")) {
-            if (!trim.startsWith("ws")) {
+        String sendScheme = apiUrlScheme(trim);
+        if (this.apiWsMode || isWsScheme(sendScheme)) {
+            if (!isWsScheme(sendScheme)) {
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("WebSocket 地址需以 ws:// 或 wss:// 开头");
                 return;
             }
+            trim = normalizeApiUrlScheme(trim);
             button.setEnabled(false);
             button.setText("连接中…");
             textView.setText("连接中…");
-            final String[] prepareApiSend = prepareApiSend(trim, editText2.getText().toString(), editText3.getText().toString());
+            final String[] prepareApiSend;
+            try {
+                prepareApiSend = prepareApiSend(trim, editText2.getText().toString(), editText3.getText().toString());
+            } catch (IllegalStateException e) {
+                // Env var cannot expand: do not send raw/half text.
+                button.setEnabled(true);
+                button.setText("发送请求");
+                textView.setText("未发送：" + e.getMessage());
+                showNotice("未发送：" + e.getMessage());
+                return;
+            }
+            final byte[] wsRawBody = validRawBody(prepareApiSend[2], this.apiDraftBodyBytes);
             boolean z = this.apiUseCookie;
             final boolean z2 = this.apiAutoSave;
             new Thread(new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda93
                 @Override // java.lang.Runnable
                 public final void run() {
-                    MainActivity.this.m221lambda$renderApi$433$comyuezyucaptureMainActivity(prepareApiSend, z, z2, button, textView);
+                    MainActivity.this.m221lambda$renderApi$433$comyuezyucaptureMainActivity(prepareApiSend, z, z2, button, textView, wsRawBody);
                 }
             }).start();
             return;
         }
-        if (!trim.startsWith("http")) {
-            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("URL 需以 http/https 开头");
+        if (!isHttpScheme(sendScheme)) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("URL 需以 http:// 或 https:// 开头");
             return;
         }
+        trim = normalizeApiUrlScheme(trim);
         button.setEnabled(false);
         button.setText("发送中…");
         textView.setText("发送中…");
-        String[] prepareApiSend2 = prepareApiSend(trim, editText2.getText().toString(), editText3.getText().toString());
+        String[] prepareApiSend2;
+        try {
+            prepareApiSend2 = prepareApiSend(trim, editText2.getText().toString(), editText3.getText().toString());
+        } catch (IllegalStateException e) {
+            button.setEnabled(true);
+            button.setText("发送请求");
+            textView.setText("未发送：" + e.getMessage());
+            showNotice("未发送：" + e.getMessage());
+            return;
+        }
         final Record record = new Record();
         record.method = strArr[0];
         record.url = prepareApiSend2[0];
         record.reqHeaders = parseHeaders(prepareApiSend2[1]);
-        record.reqBody = prepareApiSend2[2].getBytes(StandardCharsets.UTF_8);
+        record.reqBody = draftSendBodyBytes(prepareApiSend2[2]);
         final boolean equals = "二级代理".equals(this.apiProxy);
         final boolean equals2 = "HTTP/1.1".equals(this.apiProtocol);
         int i = this.apiRedirects;
@@ -13631,8 +15361,8 @@ public final class MainActivity extends Activity {
     }
 
     /* renamed from: lambda$renderApi$433$com-yuez-yucapture-MainActivity, reason: not valid java name */
-    /* synthetic */ void m221lambda$renderApi$433$comyuezyucaptureMainActivity(String[] strArr, boolean z, final boolean z2, final Button button, final TextView textView) {
-        final Record sendWs = sendWs(strArr[0], strArr[1], strArr[2]);
+    /* synthetic */ void m221lambda$renderApi$433$comyuezyucaptureMainActivity(String[] strArr, boolean z, final boolean z2, final Button button, final TextView textView, byte[] rawBody) {
+        final Record sendWs = sendWs(strArr[0], strArr[1], strArr[2], rawBody);
         if (z) {
             saveResponseCookies(sendWs);
         }
@@ -13662,53 +15392,83 @@ public final class MainActivity extends Activity {
             append = new StringBuilder().append(record.state).append(" ");
             str = record.note;
         }
-        textView.setText(append2.append(append.append(str).toString()).append("\n时长：").append(record.durationMs()).append(" ms\n\n").append(prettyPreview(record)).toString());
+        this.apiLastResponse = append2.append(append.append(str).toString()).append("\n时长：").append(record.durationMs()).append(" ms\n\n").append(prettyPreview(record)).toString();
+        textView.setText(this.apiLastResponse);
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity(z ? "WebSocket 已发送，结果已记入调试列表" : "WebSocket 已发送（自动保存关，未记入列表）");
     }
 
     /* renamed from: lambda$renderApi$436$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m223lambda$renderApi$436$comyuezyucaptureMainActivity(Record record, boolean z, boolean z2, int i, final boolean z3, final Button button, final boolean z4, final TextView textView) {
-        boolean z5;
         Record send = Sender.send(this.state.store, record.method, record.url, record.reqHeaders, record.reqBody, (this.state.capturing && "VPN".equals(this.state.mode)) ? this.state.vpnProtector : null, this.state.proxy.senderFactory(), z, z2);
         ArrayList arrayList = new ArrayList();
         arrayList.add(send);
         Record record2 = send;
         int i2 = 0;
-        while (i2 < i && (record2.statusCode == 301 || record2.statusCode == 302 || record2.statusCode == 303 || record2.statusCode == 307 || record2.statusCode == 308)) {
-            Iterator<String[]> it = record2.respHeaders.iterator();
-            String str = null;
-            while (true) {
-                z5 = true;
-                if (!it.hasNext()) {
-                    break;
-                }
-                String[] next = it.next();
-                if (next[0].equalsIgnoreCase("Location")) {
-                    str = next[1];
+        // Batch E H2: bounded by hop count, and every failure
+        // breaks with the error on the record. The old loop
+        // swallowed exceptions without advancing the counter, so
+        // a malformed Location retried the same 3xx forever.
+        for (int hop = 0; hop < i
+                && (record2.statusCode == 301 || record2.statusCode == 302
+                || record2.statusCode == 303 || record2.statusCode == 307
+                || record2.statusCode == 308); hop++) {
+            String location = null;
+            for (String[] respHeader : record2.respHeaders) {
+                if (respHeader != null && respHeader.length >= 2
+                        && respHeader[0] != null
+                        && respHeader[0].equalsIgnoreCase("Location")
+                        && respHeader[1] != null
+                        && !respHeader[1].trim().isEmpty()) {
+                    location = respHeader[1].trim();
+                    break; // first Location wins
                 }
             }
-            if (str == null || str.trim().isEmpty()) {
-                break;
-            }
+            if (location == null) break;
             try {
-                String uri = new URI(record2.url).resolve(str.trim()).toString();
-                if (!uri.startsWith("http")) {
+                String uri = new URI(record2.url).resolve(location).toString();
+                String targetScheme = apiUrlScheme(uri);
+                if (!isHttpScheme(targetScheme)) {
+                    record2.note = appendNote(record2.note,
+                            "重定向目标不是 http/https，已停止跟随：" + uri);
                     break;
                 }
-                try {
-                    z5 = true ^ new URI(uri).getHost().equalsIgnoreCase(new URI(record2.url).getHost());
-                } catch (Exception e) {
+                uri = normalizeApiUrlScheme(uri);
+                String fromScheme = apiUrlScheme(record2.url);
+                String fromHost = redirectHostOf(record2.url);
+                String toHost = redirectHostOf(uri);
+                if (toHost.isEmpty()) {
+                    record2.note = appendNote(record2.note,
+                            "重定向目标缺少主机名，已停止跟随：" + uri);
+                    break;
                 }
-                String str2 = (record2.statusCode == 307 || record2.statusCode == 308) ? record2.method : "GET";
-                byte[] bArr = str2.equals("GET") ? new byte[0] : record2.reqBody;
+                // Cross-host or https->http downgrade: strip every
+                // credential-style header, not just Authorization/
+                // Cookie (custom X-API-Key etc. leaked before, and
+                // downgrade sent Authorization in cleartext).
+                boolean stripSensitive = !toHost.equals(fromHost)
+                        || ("https".equals(fromScheme)
+                        && "http".equals(targetScheme));
+                String nextMethod = redirectMethodFor(
+                        record2.statusCode, record2.method);
+                boolean dropBody = nextMethod.equals("GET")
+                        || nextMethod.equals("HEAD");
+                byte[] nextBody = dropBody ? new byte[0] : record2.reqBody;
                 ArrayList arrayList2 = new ArrayList();
-                for (String[] strArr : record2.reqHeaders) {
-                    String lowerCase = strArr[0].toLowerCase(Locale.ROOT);
-                    if (!lowerCase.equals("host") && !lowerCase.equals("content-length") && (!str2.equals("GET") || !lowerCase.equals("content-type"))) {
-                        if (!z5 || (!lowerCase.equals("authorization") && !lowerCase.equals("cookie"))) {
-                            arrayList2.add(strArr);
-                        }
-                    }
+                for (String[] reqHeader : record2.reqHeaders) {
+                    if (reqHeader == null || reqHeader.length < 2
+                            || reqHeader[0] == null) continue;
+                    String lowerCase = reqHeader[0].trim()
+                            .toLowerCase(Locale.ROOT);
+                    if (lowerCase.equals("host")
+                            || lowerCase.equals("content-length")) continue;
+                    if (dropBody && (lowerCase.equals("content-type")
+                            || lowerCase.equals("content-encoding")
+                            || lowerCase.equals("transfer-encoding")
+                            || lowerCase.equals("expect")
+                            || lowerCase.equals("content-md5"))) continue;
+                    if (stripSensitive
+                            && isSensitiveRedirectHeader(lowerCase)) continue;
+                    arrayList2.add(reqHeader);
                 }
                 if (z3) {
                     saveResponseCookies(record2);
@@ -13725,14 +15485,20 @@ public final class MainActivity extends Activity {
                         arrayList2.add(new String[]{"Cookie", headerFor});
                     }
                 }
-                record2 = Sender.send(this.state.store, str2, uri, arrayList2, bArr, (this.state.capturing && "VPN".equals(this.state.mode)) ? this.state.vpnProtector : null, this.state.proxy.senderFactory(), z, z2);
+                record2 = Sender.send(this.state.store, nextMethod, uri, arrayList2, nextBody, (this.state.capturing && "VPN".equals(this.state.mode)) ? this.state.vpnProtector : null, this.state.proxy.senderFactory(), z, z2);
                 arrayList.add(record2);
                 i2++;
             } catch (Exception e2) {
+                record2.note = appendNote(record2.note,
+                        "重定向失败，已停止跟随：" + errText(e2));
+                break;
             }
         }
+        if (i2 > 0 && send.reqStart > 0) {
+            // Report the whole chain duration, not just last hop.
+            record2.reqStart = send.reqStart;
+        }
         final Record cap13493record2 = record2;
-        final int cap13493i2 = i2;
         final int cap13514i2 = i2;
         postAlive(new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda75
             @Override // java.lang.Runnable
@@ -13740,6 +15506,10 @@ public final class MainActivity extends Activity {
                 MainActivity.this.m222lambda$renderApi$435$comyuezyucaptureMainActivity(button, z3, cap13493record2, z4, arrayList, textView, cap13514i2);
             }
         });
+    }
+
+    static String appendNote(String note, String extra) {
+        return note == null || note.isEmpty() ? extra : note + "；" + extra;
     }
 
     /* renamed from: lambda$renderApi$435$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -13767,7 +15537,8 @@ public final class MainActivity extends Activity {
             append = new StringBuilder().append(record.state).append(" ");
             str = record.note;
         }
-        textView.setText(append2.append(append.append(str).toString()).append("\n时长：").append(record.durationMs()).append(" ms\n\n").append(prettyPreview(record)).toString());
+        this.apiLastResponse = append2.append(append.append(str).toString()).append("\n时长：").append(record.durationMs()).append(" ms\n\n").append(prettyPreview(record)).toString();
+        textView.setText(this.apiLastResponse);
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity(i > 0 ? "已发送，跟随重定向 " + i + " 次" : "已发送，结果已记入调试列表");
     }
 
@@ -13779,17 +15550,22 @@ public final class MainActivity extends Activity {
             editText.setText(trim);
             this.apiDraftUrl = trim;
             this.apiParamsDirty = false;
+            this.apiDraftParams = null;
+            flushDraftPersist();
         }
-        if (!trim.startsWith("http") && !trim.startsWith("ws")) {
+        String saveScheme = apiUrlScheme(trim);
+        if (!isHttpScheme(saveScheme) && !isWsScheme(saveScheme)) {
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("URL 需以 http/https 或 ws/wss 开头");
             return;
         }
+        trim = normalizeApiUrlScheme(trim);
         List<Store.ApiItem> loadApiItemsCached = loadApiItemsCached();
         final Store.ApiItem apiItem = new Store.ApiItem();
-        apiItem.method = (this.apiWsMode || trim.startsWith("ws")) ? "WS" : strArr[0];
+        apiItem.method = (this.apiWsMode || isWsScheme(saveScheme)) ? "WS" : strArr[0];
         apiItem.url = trim;
         apiItem.headers = editText2.getText().toString();
         apiItem.body = editText3.getText().toString();
+        apiItem.bodyBytes = validRawBody(apiItem.body, this.apiDraftBodyBytes);
         apiItem.script = this.apiDraftScript;
         apiItem.authType = this.apiAuthType;
         apiItem.authVal = this.apiAuthVal;
@@ -13800,27 +15576,50 @@ public final class MainActivity extends Activity {
         apiItem.autoSave = this.apiAutoSave;
         apiItem.proxy = this.apiProxy;
         apiItem.updatedAt = System.currentTimeMillis();
-        apiItem.name = this.apiDraftName.isEmpty() ? apiItem.method + " " + trim : this.apiDraftName;
+        // vc829: an auto-generated name ("GET https://...") kept the
+        // old method/URL after editing, producing duplicate stale
+        // names in the collection. Regenerate auto names; only a
+        // user-chosen name is kept verbatim.
+        apiItem.name = (this.apiDraftName.isEmpty()
+                || this.apiDraftName.matches("^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|WS) (https?|wss?)://.*"))
+                ? apiItem.method + " " + trim : this.apiDraftName;
+        this.apiDraftName = apiItem.name;
         apiItem.folder = this.apiFolder.equals("全部") ? "默认集合" : this.apiFolder;
         ensureApiFolder(apiItem.folder);
-        boolean anyMatch = loadApiItemsCached.stream().anyMatch(new Predicate() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda322
-            @Override // java.util.function.Predicate
-            public final boolean test(Object obj) {
-                return MainActivity.lambda$renderApi$438(apiItem, (Store.ApiItem) obj);
-            }
-        });
-        loadApiItemsCached.removeIf(new Predicate() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda323
-            @Override // java.util.function.Predicate
-            public final boolean test(Object obj) {
-                return MainActivity.lambda$renderApi$439(apiItem, (Store.ApiItem) obj);
-            }
-        });
-        loadApiItemsCached.add(0, apiItem);
+        // Batch E H3: locked cipher carried on the draft is
+        // written back verbatim (merge also preserves the source
+        // item's cipher when the draft has none).
+        if ((apiItem.authVal == null || apiItem.authVal.isEmpty())
+                && this.apiDraftAuthCipher != null
+                && !this.apiDraftAuthCipher.isEmpty()) {
+            apiItem.authVal = this.apiDraftAuthCipher;
+            apiItem.authValLocked = true;
+        }
+        // Batch E H4: replace only the draft's source item (or a
+        // byte-identical twin); a different same-name/same-URL
+        // request is kept, never silently overwritten.
+        int merged = mergeApiItemInto(loadApiItemsCached, apiItem,
+                this.apiSrcFolder, this.apiSrcName, this.apiSrcMethod,
+                this.apiSrcUrl, this.apiSrcUpdatedAt);
         this.apiDraftMethod = apiItem.method;
         this.apiDraftUrl = apiItem.url;
         this.apiDraftHeaders = apiItem.headers;
         this.apiDraftBody = apiItem.body;
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(saveApiItemsCached(loadApiItemsCached) ? anyMatch ? "已覆盖同 URL 请求" : "已保存到集合，重启后仍在" : "保存失败：内容过长或存储异常");
+        this.apiDraftBodyBytes = validRawBody(apiItem.body, apiItem.bodyBytes);
+        boolean savedOk = saveApiItemsCached(loadApiItemsCached);
+        if (savedOk) {
+            rememberDraftSource(apiItem);
+            if (apiItem.authValLocked) {
+                this.apiDraftAuthCipher = apiItem.authVal;
+            }
+            syncDraftToTab();
+            if (this.draftTabBound && this.activeTab >= 0
+                    && this.activeTab < this.apiTabs.size()) {
+                this.apiTabs.get(this.activeTab).saved = true;
+                persistTabs();
+            }
+        }
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(savedOk ? merged == 3 ? "已保存为新条目（同名同 URL 的旧条目已保留）" : merged == 1 || merged == 2 ? "已更新集合请求" : "已保存到集合，重启后仍在" : "保存失败：内容过长或存储异常");
         renderApi();
     }
 
@@ -13884,8 +15683,10 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderApi$442$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m226lambda$renderApi$442$comyuezyucaptureMainActivity() {
+        ensureDraftBound();
         resetApiDraft(this.apiWsMode);
         this.apiDraftUrl = this.apiWsMode ? "wss://" : "https://";
+        syncDraftToTab();
         renderApi();
     }
 
@@ -13923,6 +15724,7 @@ public final class MainActivity extends Activity {
         }
         String[] split2 = split[0].trim().split("\\s+");
         if (split2.length >= 2) {
+            ensureDraftBound();
             this.apiDraftMethod = split2[0].toUpperCase(Locale.ROOT);
             String str2 = split2[1];
             StringBuilder sb = new StringBuilder();
@@ -13947,7 +15749,10 @@ public final class MainActivity extends Activity {
             this.apiDraftUrl = str2;
             this.apiDraftHeaders = sb.toString().trim();
             this.apiDraftBody = sb2.toString().trim();
+            this.apiDraftBodyBytes = null;
             this.apiWsMode = false;
+            clearDraftSource();
+            syncDraftToTab();
             renderApi();
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("报文已导入");
             return;
@@ -13972,6 +15777,7 @@ public final class MainActivity extends Activity {
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("cURL 里没找到 URL");
             return;
         }
+        ensureDraftBound();
         this.apiDraftUrl = matcher.group();
         Matcher matcher2 = Pattern.compile("-X\\s+(\\w+)").matcher(str);
         this.apiDraftMethod = matcher2.find() ? matcher2.group(1).toUpperCase(Locale.ROOT) : "GET";
@@ -13983,10 +15789,13 @@ public final class MainActivity extends Activity {
         this.apiDraftHeaders = sb.toString().trim();
         Matcher matcher4 = Pattern.compile("(?:-d|--data(?:-raw)?)\\s+['\"]([^'\"]*)['\"]").matcher(str);
         this.apiDraftBody = matcher4.find() ? matcher4.group(1) : "";
+        this.apiDraftBodyBytes = null;
         if (!this.apiDraftBody.isEmpty() && this.apiDraftMethod.equals("GET")) {
             this.apiDraftMethod = "POST";
         }
         this.apiWsMode = false;
+        clearDraftSource();
+        syncDraftToTab();
         renderApi();
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity("cURL 已导入");
     }
@@ -13997,7 +15806,7 @@ public final class MainActivity extends Activity {
         record.method = this.apiWsMode ? "WS" : strArr[0];
         record.url = editText.getText().toString().trim();
         record.reqHeaders = parseHeaders(editText2.getText().toString());
-        record.reqBody = editText3.getText().toString().getBytes(StandardCharsets.UTF_8);
+        record.reqBody = draftSendBodyBytes(editText3.getText().toString());
         copy("curl", Export.curl(record));
     }
 
@@ -14007,7 +15816,7 @@ public final class MainActivity extends Activity {
         record.method = this.apiWsMode ? "WS" : strArr[0];
         record.url = editText.getText().toString().trim();
         record.reqHeaders = parseHeaders(editText2.getText().toString());
-        record.reqBody = editText3.getText().toString().getBytes(StandardCharsets.UTF_8);
+        record.reqBody = draftSendBodyBytes(editText3.getText().toString());
         codeGenDialog(record);
     }
 
@@ -14052,7 +15861,24 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderApi$453$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m237lambda$renderApi$453$comyuezyucaptureMainActivity(String str) {
-        this.state.prefs().edit().putString("apiEnv", str.trim()).apply();
+        String vars = str.trim();
+        android.content.SharedPreferences.Editor ed =
+            this.state.prefs().edit().putString("apiEnv", vars);
+        // Keep the active profile in sync, else switching away and
+        // back silently reverted this edit.
+        String active = this.state.prefs().getString("apiEnvActive", "");
+        if (!active.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            for (String q : this.state.prefs().getString("apiEnvProfiles", "").split("\u0002")) {
+                if (q.isEmpty()) continue;
+                if (sb.length() > 0) sb.append("\u0002");
+                if (q.startsWith(active + "\u0001"))
+                    sb.append(active).append("\u0001").append(vars);
+                else sb.append(q);
+            }
+            ed.putString("apiEnvProfiles", sb.toString());
+        }
+        ed.apply();
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity("环境变量已保存");
     }
 
@@ -14073,17 +15899,21 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderApi$456$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m240lambda$renderApi$456$comyuezyucaptureMainActivity() {
+        startDraftInNewTab();
         this.apiWsMode = false;
         this.apiComposerOpen = true;
         resetApiDraft(false);
+        syncDraftToTab();
         renderApi();
     }
 
     /* renamed from: lambda$renderApi$457$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m241lambda$renderApi$457$comyuezyucaptureMainActivity() {
+        startDraftInNewTab();
         this.apiWsMode = true;
         this.apiComposerOpen = true;
         resetApiDraft(true);
+        syncDraftToTab();
         renderApi();
     }
 
@@ -14147,12 +15977,18 @@ public final class MainActivity extends Activity {
             return "已有同名文件夹，换个名字";
         }
         List<Store.ApiItem> loadApiItemsCached = loadApiItemsCached();
+        for (Store.ApiItem apiItem : loadApiItemsCached)
+            if (apiItem.folder.equals(trim)) return "已有同名文件夹，换个名字";
         for (Store.ApiItem apiItem : loadApiItemsCached) {
             if (apiItem.folder.equals(this.apiFolder)) {
                 apiItem.folder = trim;
             }
         }
-        saveApiItemsCached(loadApiItemsCached);
+        if (!saveApiItemsCached(loadApiItemsCached)) return "保存失败：存储异常，文件夹未重命名";
+        for (ApiTab t : this.apiTabs)
+            if (this.apiFolder.equals(t.srcFolder)) t.srcFolder = trim;
+        if (this.apiFolder.equals(this.apiSrcFolder)) this.apiSrcFolder = trim;
+        persistTabs();
         this.state.store.settings.apiFolders.remove(this.apiFolder);
         ensureApiFolder(trim);
         this.apiFolder = trim;
@@ -14179,7 +16015,10 @@ public final class MainActivity extends Activity {
                 return MainActivity.this.m247lambda$renderApi$463$comyuezyucaptureMainActivity((Store.ApiItem) obj);
             }
         });
-        saveApiItemsCached(loadApiItemsCached);
+        if (!saveApiItemsCached(loadApiItemsCached)) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("删除失败：存储异常，文件夹保留");
+            return;
+        }
         this.state.store.settings.apiFolders.remove(this.apiFolder);
         this.state.saveSettings();
         this.apiDetail = false;
@@ -14194,14 +16033,25 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderApi$467$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m251lambda$renderApi$467$comyuezyucaptureMainActivity(Store.ApiItem apiItem) {
+        // D2: opening a collection item gets its own tab; the old
+        // draft is synced to its tab first instead of being
+        // overwritten by (or overwriting) this item on next sync.
+        ApiTab boundTab = startDraftInNewTab();
         this.apiWsMode = "WS".equals(apiItem.method);
         this.apiDraftMethod = this.apiWsMode ? "GET" : apiItem.method;
         this.apiDraftUrl = apiItem.url;
         this.apiDraftHeaders = apiItem.headers;
         this.apiDraftBody = apiItem.body;
+        this.apiDraftBodyBytes = apiItem.validRawBody();
         this.apiDraftScript = apiItem.script == null ? "" : apiItem.script;
         this.apiAuthType = apiItem.authType == null ? "无" : apiItem.authType;
         this.apiAuthVal = (apiItem.authValLocked || apiItem.authVal == null) ? "" : apiItem.authVal;
+        // Batch E H3/H4: remember which item this draft came from
+        // and carry its locked cipher, so any save path (editor
+        // or tab-close) updates that item and preserves the cipher.
+        rememberDraftSource(apiItem);
+        this.apiDraftAuthCipher = apiItem.authValLocked
+                && apiItem.authVal != null ? apiItem.authVal : "";
         this.apiDoc = apiItem.doc != null ? apiItem.doc : "";
         this.apiProtocol = apiItem.protocol == null ? "自动" : apiItem.protocol;
         this.apiRedirects = apiItem.redirects;
@@ -14209,7 +16059,14 @@ public final class MainActivity extends Activity {
         this.apiAutoSave = apiItem.autoSave;
         this.apiProxy = apiItem.proxy == null ? "不使用" : apiItem.proxy;
         this.apiDraftName = apiItem.name;
+        this.apiLastResponse = "";
         this.apiComposerOpen = true;
+        if (apiItem.folder != null && !apiItem.folder.isEmpty()) {
+            boundTab.folder = apiItem.folder;
+        }
+        syncDraftToTab();
+        boundTab.saved = true;
+        persistTabs();
         renderApi();
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity(apiItem.authValLocked ? "已载入集合请求（授权密文无法解密，已保留原密文未载入）" : "已载入集合请求");
     }
@@ -14227,19 +16084,26 @@ public final class MainActivity extends Activity {
     /* renamed from: lambda$renderApi$469$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m252lambda$renderApi$469$comyuezyucaptureMainActivity(final Store.ApiItem apiItem) {
         List<Store.ApiItem> loadApiItemsCached = loadApiItemsCached();
-        loadApiItemsCached.removeIf(new Predicate() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda559
-            @Override // java.util.function.Predicate
-            public final boolean test(Object obj) {
-                return MainActivity.lambda$renderApi$468(apiItem, (Store.ApiItem) obj);
+        // Remove ONE match: same method+url+updatedAt (batch import in
+        // one millisecond) used to delete every twin at once.
+        boolean removed = false;
+        for (int k = 0; k < loadApiItemsCached.size(); k++) {
+            if (lambda$renderApi$468(apiItem, loadApiItemsCached.get(k))) {
+                loadApiItemsCached.remove(k);
+                removed = true;
+                break;
             }
-        });
-        saveApiItemsCached(loadApiItemsCached);
+        }
+        if (!removed || !saveApiItemsCached(loadApiItemsCached)) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("删除失败：未找到或存储异常");
+            return;
+        }
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已删除");
         renderApi();
     }
 
     static /* synthetic */ boolean lambda$renderApi$468(Store.ApiItem apiItem, Store.ApiItem apiItem2) {
-        return apiItem2.method.equals(apiItem.method) && apiItem2.url.equals(apiItem.url) && apiItem2.updatedAt == apiItem.updatedAt;
+        return apiItem2.method.equals(apiItem.method) && apiItem2.url.equals(apiItem.url) && apiItem2.updatedAt == apiItem.updatedAt && eq(apiItem2.name, apiItem.name) && eq(apiItem2.folder, apiItem.folder);
     }
 
     /* renamed from: lambda$renderApi$473$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -14256,7 +16120,7 @@ public final class MainActivity extends Activity {
                 record.method = apiItem.method;
                 record.url = apiItem.url;
                 record.reqHeaders = parseHeaders(apiItem.headers);
-                record.reqBody = apiItem.body.getBytes(StandardCharsets.UTF_8);
+                record.reqBody = apiItem.effectiveBodyBytes();
                 copy("curl", Export.curl(record));
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("cURL 已复制");
                 return;
@@ -14279,13 +16143,19 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderApi$471$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m254lambda$renderApi$471$comyuezyucaptureMainActivity(Store.ApiItem apiItem, String str) {
+        if (str == null || str.trim().isEmpty()) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("名称不能为空，未重命名");
+            return;
+        }
         List<Store.ApiItem> loadApiItemsCached = loadApiItemsCached();
         for (Store.ApiItem apiItem2 : loadApiItemsCached) {
             if (apiItem2.method.equals(apiItem.method) && apiItem2.url.equals(apiItem.url) && apiItem2.updatedAt == apiItem.updatedAt) {
                 apiItem2.name = str.trim();
+                break;
             }
         }
-        saveApiItemsCached(loadApiItemsCached);
+        if (!saveApiItemsCached(loadApiItemsCached))
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("重命名保存失败：存储异常");
         renderApi();
     }
 
@@ -14445,6 +16315,10 @@ public final class MainActivity extends Activity {
                 arrayList.add(apiItem);
             }
         }
+        if (arrayList.isEmpty()) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("集合「" + str + "」为空，没有可导出的请求");
+            return;
+        }
         copy("postman", PostmanImport.exportCollection(arrayList, str));
         m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已复制集合「" + str + "」Postman JSON（" + arrayList.size() + " 条）");
     }
@@ -14462,12 +16336,18 @@ public final class MainActivity extends Activity {
             return "已有同名文件夹";
         }
         List<Store.ApiItem> loadApiItemsCached = loadApiItemsCached();
+        for (Store.ApiItem apiItem : loadApiItemsCached)
+            if (apiItem.folder.equals(trim)) return "已有同名文件夹";
         for (Store.ApiItem apiItem : loadApiItemsCached) {
             if (apiItem.folder.equals(str)) {
                 apiItem.folder = trim;
             }
         }
-        saveApiItemsCached(loadApiItemsCached);
+        if (!saveApiItemsCached(loadApiItemsCached)) return "保存失败：存储异常，文件夹未重命名";
+        for (ApiTab t : this.apiTabs)
+            if (str.equals(t.srcFolder)) t.srcFolder = trim;
+        if (str.equals(this.apiSrcFolder)) this.apiSrcFolder = trim;
+        persistTabs();
         this.state.store.settings.apiFolders.remove(str);
         ensureApiFolder(trim);
         renderApi();
@@ -14485,7 +16365,10 @@ public final class MainActivity extends Activity {
                 return equals;
             }
         });
-        saveApiItemsCached(loadApiItemsCached);
+        if (!saveApiItemsCached(loadApiItemsCached)) {
+            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("删除失败：存储异常，文件夹保留");
+            return;
+        }
         this.state.store.settings.apiFolders.remove(str);
         this.state.saveSettings();
         renderApi();
@@ -14495,7 +16378,7 @@ public final class MainActivity extends Activity {
     /* renamed from: importPostmanParsed, reason: merged with bridge method [inline-methods] and merged with bridge method [inline-methods] */
     public void m259lambda$renderApi$476$comyuezyucaptureMainActivity(PostmanImport.Result result) {
         try {
-            if (result.items.isEmpty()) {
+            if (result.items.isEmpty() && result.variables.isEmpty()) {
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("导入失败：没有可导入的请求");
                 return;
             }
@@ -14550,10 +16433,22 @@ public final class MainActivity extends Activity {
                 sb2.append("；文件字段 ").append(result.skippedFiles).append(" 个跳过");
             }
             if (result.skippedDisabled > 0) {
-                sb2.append("；禁用项 ").append(result.skippedDisabled).append(" 个跳过");
+                sb2.append("；禁用参数/表单项 ").append(result.skippedDisabled).append(" 个跳过（禁用头已保留）");
+            }
+            if (result.skippedAuth > 0) {
+                sb2.append("；不支持的鉴权 ").append(result.skippedAuth).append(" 个跳过");
+            }
+            if (result.skippedDeep > 0) {
+                sb2.append("；嵌套过深 ").append(result.skippedDeep).append(" 项跳过");
+            }
+            if (result.skippedOversize > 0) {
+                sb2.append("；过大 ").append(result.skippedOversize).append(" 条跳过");
             }
             if (result.skippedNoUrl > 0) {
                 sb2.append("；无URL ").append(result.skippedNoUrl).append(" 个跳过");
+            }
+            if (result.skippedVars > 0) {
+                sb2.append("；变量 ").append(result.skippedVars).append(" 个跳过（名/值含换行等）");
             }
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity(sb2.toString());
             this.apiDetail = false;
@@ -14625,7 +16520,7 @@ public final class MainActivity extends Activity {
             f = 16.0f;
         } else {
             f = 16.0f;
-            TextView tv2 = this.ui.tv(this, "筛选中：" + this.favFilter + (this.favSearch.isEmpty() ? "" : " · \"" + this.favSearch + "\"") + "（点此清除）", 13.0f, this.ui.accent, false);
+            TextView tv2 = this.ui.tv(this, "筛选中：" + this.favFilter + (this.favSearch.isEmpty() ? "" : " · \"" + this.favSearch + "\"") + "（点此清除）", 13.0f, this.ui.accentText, false);
             tv2.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 10.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f));
             tv2.setClickable(true);
             tv2.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda167
@@ -14637,7 +16532,7 @@ public final class MainActivity extends Activity {
             pageScaffold.addView(tv2);
         }
         if (apply.isEmpty()) {
-            TextView tv3 = this.ui.tv(this, list.isEmpty() ? "没有记录" : "没有符合筛选的收藏", 14.0f, this.ui.sub, false);
+            TextView tv3 = this.ui.tv(this, list.isEmpty() ? "暂无收藏\n在记录列表长按一条即可收藏" : "没有符合筛选的收藏", 14.0f, this.ui.sub, false);
             tv3.setGravity(17);
             tv3.setPadding(this.ui.dp(this, 24.0f), this.ui.dp(this, 270.0f), this.ui.dp(this, 24.0f), 0);
             pageScaffold.addView(tv3);
@@ -14665,7 +16560,7 @@ public final class MainActivity extends Activity {
             }
             if (this.favGroup && !record2.host.equals(str)) {
                 String str2 = record2.host;
-                TextView tv5 = this.ui.tv(this, record2.host, 13.0f, this.ui.accent, true);
+                TextView tv5 = this.ui.tv(this, record2.host, 13.0f, this.ui.accentText, true);
                 tv5.setPadding(this.ui.dp(this, f), this.ui.dp(this, 12.0f), this.ui.dp(this, f), this.ui.dp(this, 4.0f));
                 pageScaffold.addView(tv5);
                 str = str2;
@@ -14712,7 +16607,8 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderFavorites$501$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m383lambda$renderFavorites$501$comyuezyucaptureMainActivity(final List list) {
-        anchoredMenu(new String[][]{new String[]{"filter", "筛选"}, new String[]{"search", "搜索"}, new String[]{"sort", "排序"}, new String[]{"share", "分享"}, new String[]{"export", "导出"}, new String[]{"grid", "预览模式"}, new String[]{"link", "域名分组"}}, new Runnable[]{new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda84
+        String dis = list.isEmpty() ? "!" : "";
+        anchoredMenu(new String[][]{new String[]{"filter", "筛选", dis}, new String[]{"search", "搜索", dis}, new String[]{"sort", "排序", dis}, new String[]{"share", "分享", dis}, new String[]{"export", "导出", dis}, new String[]{"grid", "预览模式", this.state.store.settings.previewCompact ? "✓" : ""}, new String[]{"link", "域名分组", this.state.store.settings.groupByDomain ? "✓" : ""}}, new Runnable[]{new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda84
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m376lambda$renderFavorites$494$comyuezyucaptureMainActivity();
@@ -14905,6 +16801,7 @@ public final class MainActivity extends Activity {
         input.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
         row.addView(input);
         TextView chipView = this.ui.chipView(this, "搜索", false);
+        {LinearLayout.LayoutParams _lp=new LinearLayout.LayoutParams(-2,-2);_lp.leftMargin=this.ui.dp(this,8);chipView.setLayoutParams(_lp);chipView.setGravity(17);}
         chipView.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda468
             @Override // android.view.View.OnClickListener
             public final void onClick(View view) {
@@ -14938,6 +16835,7 @@ public final class MainActivity extends Activity {
         }
         HorizontalScrollView horizontalScrollView = new HorizontalScrollView(this);
         horizontalScrollView.setHorizontalScrollBarEnabled(false);
+        horizontalScrollView.setHorizontalFadingEdgeEnabled(true);horizontalScrollView.setFadingEdgeLength(this.ui.dp(this, 24.0f));
         LinearLayout row2 = this.ui.row(this);
         row2.setPadding(this.ui.dp(this, 12.0f), this.ui.dp(this, 4.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 4.0f));
         for (String str2 : linkedHashSet) {
@@ -14999,9 +16897,9 @@ public final class MainActivity extends Activity {
             col.setLayoutParams(new LinearLayout.LayoutParams(0, -2, f));
             TextView _rt=this.ui.tv(this, (rule3.name.isEmpty() ? ruleTypeName(rule3.type) : rule3.name) + ((rule3.breakpointReq || rule3.breakpointResp) ? "  · 断点" : ""), 15.0f, rule3.enabled?this.ui.text:this.ui.readGrey, true);
             _rt.setSingleLine(true);_rt.setEllipsize(android.text.TextUtils.TruncateAt.END);col.addView(_rt);
-            TextView _rm=this.ui.tv(this, ruleTypeName(rule3.type) + " · " + (rule3.stage.equals("request") ? "请求" : rule3.stage.equals("response") ? "响应" : "双向") + (rule3.group.isEmpty() ? "" : " · " + rule3.group) + (rule3.priority!=0 ? " · 优先级 " + rule3.priority : "") + (rule3.hitCount > 0 ? " · 命中 " + rule3.hitCount : ""), 12.0f, this.ui.accentText, false);
+            TextView _rm=this.ui.tv(this, ruleTypeName(rule3.type) + " · " + (rule3.stage.equals("request") ? "请求" : rule3.stage.equals("response") ? "响应" : "双向") + (rule3.group.isEmpty() ? "" : " · " + rule3.group) + (rule3.priority!=0 ? " · 优先级 " + rule3.priority : "") + (rule3.hitCount > 0 ? " · 命中 " + rule3.hitCount : ""), 12.0f, rule3.enabled?this.ui.accentText:this.ui.readGrey, false);
             _rm.setSingleLine(true);_rm.setEllipsize(android.text.TextUtils.TruncateAt.END);col.addView(_rm);
-            TextView _ru=this.ui.tv(this, (rule3.methodMatch.isEmpty() ? "" : rule3.methodMatch + "  ") + (rule3.match.isEmpty() ? str : rule3.match) + (rule3.hostMatch.isEmpty() ? "" : "  ·  " + rule3.hostMatch), 12.0f, this.ui.sub, false);
+            TextView _ru=this.ui.tv(this, (rule3.methodMatch.isEmpty() ? "" : rule3.methodMatch + "  ") + (rule3.match.isEmpty() ? str : rule3.match) + (rule3.hostMatch.isEmpty() || rule3.match.contains(rule3.hostMatch) ? "" : "  ·  " + rule3.hostMatch), 12.0f, rule3.enabled?this.ui.sub:this.ui.readGrey, false);
             _ru.setSingleLine(true);_ru.setEllipsize(android.text.TextUtils.TruncateAt.END);_ru.setTypeface(android.graphics.Typeface.MONOSPACE);col.addView(_ru);
             row3.addView(col);
             col.setClickable(true);
@@ -15094,7 +16992,7 @@ public final class MainActivity extends Activity {
         int importJson = this.state.store.rules.importJson(str);
         saveRules();
         renderRules();
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(importJson > 0 ? "已导入 " + importJson + " 条重写规则（默认禁用，检查后手动启用）" : "导入失败：没有有效规则");
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(rulesImportMsg(importJson, "导入失败：没有有效规则"));
     }
 
     /* renamed from: lambda$renderRules$511$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -15332,21 +17230,21 @@ public final class MainActivity extends Activity {
         col.addView(input);
         col.addView(space(8));
         final String[] strArr = {rule2.type};
-        TextView tv = this.ui.tv(this, "行为：" + ruleTypeName(strArr[0]) + "", 14.5f, this.ui.accent, false);
+        TextView tv = this.ui.tv(this, "行为：" + ruleTypeName(strArr[0]) + "", 14.5f, this.ui.text, true);
         tv.setPadding(this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f));
         final EditText input2 = this.ui.input(this, "URL（包含文本，空=全部）", rule2.match);
         input2.setSingleLine(true);
         final EditText input3 = this.ui.input(this, "方法条件（空=全部，如 GET 或 GET,POST）", rule2.methodMatch);
         input3.setSingleLine(true);
         input3.setSingleLine(true);
-        final EditText input4 = this.ui.input(this, "域名条件（空=全部，如 example.com 或 *.example.com）", rule2.hostMatch);
+        final EditText input4 = this.ui.input(this, "如 example.com 或 *.example.com", rule2.hostMatch);
         input4.setSingleLine(true);
         input4.setSingleLine(true);
-        final EditText input5 = this.ui.input(this, "分组/标签（可空）", rule2.group);
+        final EditText input5 = this.ui.input(this, "可空", rule2.group);
         input5.setSingleLine(true);
         input5.setSingleLine(true);
         final String[] strArr2 = {rule2.stage};
-        final TextView tv2 = this.ui.tv(this, "", 14.5f, this.ui.accent, false);
+        final TextView tv2 = this.ui.tv(this, "", 14.5f, this.ui.accentText, false);
         tv2.setPadding(this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f));
         final Runnable runnable = new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda501
             @Override // java.lang.Runnable
@@ -15414,7 +17312,7 @@ public final class MainActivity extends Activity {
             }
         });
         final String[] strArr5 = {rule2.arg1.isEmpty() ? "403" : rule2.arg1};
-        final TextView tv3 = this.ui.tv(this, "", 14.5f, this.ui.accent, false);
+        final TextView tv3 = this.ui.tv(this, "", 14.5f, this.ui.accentText, false);
         tv3.setPadding(this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 4.0f), this.ui.dp(this, 8.0f));
         final Runnable runnable2 = new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda505
             @Override // java.lang.Runnable
@@ -16013,14 +17911,14 @@ public final class MainActivity extends Activity {
         col.addView(input3);
         col.addView(space(8));
         byte[] bArr2 = pending.currentBody != null ? pending.currentBody : pending.stage.equals("请求") ? record.reqBody : record.respBody;
-        final boolean isBinary = isBinary(bArr2);
-        EditText input4 = this.ui.input(this, isBinary ? "Body 为二进制（" + bArr2.length + " B），留空保持原样" : "Body", isBinary ? "" : new String(bArr2, StandardCharsets.UTF_8));
+        final boolean isBinary = isBinary(bArr2) || (bArr2 != null && bArr2.length > 256 * 1024);
+        EditText input4 = this.ui.input(this, isBinary ? "Body 较大或为二进制（" + (bArr2==null?0:bArr2.length) + " B），留空保持原样" : "Body", isBinary ? "" : new String(bArr2, StandardCharsets.UTF_8));
         input4.setMinLines(3);
         input4.setGravity(48);
         if (isBinary) {
             editText2 = input4;
             bArr = bArr2;
-            col.addView(this.ui.tv(this, "原 Body 含二进制字节，留空原样放行；填写则以 UTF-8 整体替换。", 12.0f, this.ui.warnText, false));
+            col.addView(this.ui.tv(this, "原 Body 较大或含二进制字节，留空原样放行；填写则以 UTF-8 整体替换。", 12.0f, this.ui.warnText, false));
         } else {
             editText2 = input4;
             bArr = bArr2;
@@ -16217,7 +18115,22 @@ public final class MainActivity extends Activity {
     }
     String proxyPortLabel() {
         int e = effectiveProxyPort();
-        return e != this.state.store.settings.proxyPort ? e + "（设置" + this.state.store.settings.proxyPort + "待重启）" : String.valueOf(e);
+        int set = this.state.store.settings.proxyPort;
+        if (e == set) return String.valueOf(e);
+        // vc856: distinguish occupied-port顺延 (bound != requested at
+        // start) from a setting edited mid-capture (restart to apply).
+        if (this.state.proxy.requestedPort > 0
+                && this.state.proxy.boundPort != this.state.proxy.requestedPort)
+            return e + "（实际，设置" + this.state.proxy.requestedPort + "被占顺延）";
+        return e + "（实际，设置" + set + "待重启）";
+    }
+    /** Home/drawer suffix when the live bound port differs from the
+     *  configured one; "" when they match or capture is off. */
+    String actualPortNote() {
+        if (!this.state.capturing || this.state.proxy.boundPort <= 0
+                || this.state.proxy.boundPort == this.state.store.settings.proxyPort)
+            return "";
+        return "实际端口 " + proxyPortLabel();
     }
     void renderUpstream() {
         LinearLayout pageScaffold = pageScaffold("二级代理", "");
@@ -16237,7 +18150,7 @@ public final class MainActivity extends Activity {
         });
         this.scaffoldBar.addView(r0);
         if (!this.upstreamFormOpen && settings.upstreamHost.trim().isEmpty()) {
-            TextView tv = this.ui.tv(this, "", 14.0f, this.ui.sub, false);
+            TextView tv = this.ui.tv(this, "未设置二级代理\n点右上角 + 填写上游代理", 14.0f, this.ui.sub, false);
             tv.setGravity(17);
             tv.setPadding(0, this.ui.dp(this, 120.0f), 0, 0);
             pageScaffold.addView(tv);
@@ -16465,7 +18378,7 @@ public final class MainActivity extends Activity {
         });
         this.scaffoldBar.addView(r2);
         if (!this.accessFormOpen && settings.accessAllow.trim().isEmpty() && settings.accessToken.trim().isEmpty()) {
-            TextView tv = this.ui.tv(this, "", 14.0f, this.ui.sub, false);
+            TextView tv = this.ui.tv(this, "暂无限制\n点右上角 + 设置允许 IP / 代理令牌", 14.0f, this.ui.sub, false);
             tv.setGravity(17);
             tv.setPadding(0, this.ui.dp(this, 264.0f), 0, 0);
             pageScaffold.addView(tv);
@@ -16827,6 +18740,7 @@ public final class MainActivity extends Activity {
 
     /* JADX INFO: Access modifiers changed from: package-private */
     /* renamed from: genMcpToken, reason: merged with bridge method [inline-methods] */
+    void restartMcpIfRunning(){ if(this.state.mcpServer.running){ try{this.state.mcpServer.restart(18765);}catch(Exception e){showNotice("MCP 重启失败："+errText(e)+"，30秒后自动重试");try{McpBootReceiver.scheduleWatchdog(this,30000L);}catch(Exception ignored){} } } }
     public void m425lambda$renderMcp$603$comyuezyucaptureMainActivity(Store.Settings settings) {
         byte[] bArr = new byte[18];
         new SecureRandom().nextBytes(bArr);
@@ -16837,8 +18751,274 @@ public final class MainActivity extends Activity {
         settings.mcpToken = sb.toString();
         this.state.saveSettings();
         copy("mcp-token", settings.mcpToken);
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已生成并复制令牌，请求头 Authorization: Bearer <令牌>" + (this.state.mcpServer.running ? "，重启 MCP 服务后生效" : ""));
+        boolean wasRunning=this.state.mcpServer.running; restartMcpIfRunning();
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已生成并复制令牌，请求头 Authorization: Bearer <令牌>" + (wasRunning ? "，MCP 已自动重启生效" : ""));
         renderMcp();
+    }
+
+
+    /** Normalize block-domain input to entries Store.blockDomainHit
+     *  actually matches (one per line). Common pasted forms are
+     *  canonicalized (*example.com, [::1], example.com., URL, # comment
+     *  lines); anything else lands in {@code invalid} verbatim so the
+     *  save can refuse instead of silently storing a dead entry. */
+    static List<String> normalizeBlockDomains(String text, List<String> invalid) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        for (String line : text.split("\n")) {
+            int hash = line.indexOf('#');
+            if (hash >= 0) line = line.substring(0, hash);
+            for (String token : line.split("[,;]")) {
+                String t = token.trim();
+                if (t.isEmpty()) continue;
+                String normalized = null;
+                if (t.startsWith("*") && !t.startsWith("*.")) {
+                    normalized = validDomain("*." + t.substring(1));
+                } else {
+                    normalized = validDomain(t);
+                }
+                if (normalized == null) {
+                    invalid.add(t);
+                } else if (!out.contains(normalized)) {
+                    out.add(normalized);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Normalize custom block extensions to bare exts Store matches
+     *  (css, not *.css / css;js as one token). Invalid tokens are
+     *  collected for the save to refuse. */
+    static List<String> normalizeBlockExts(String text, List<String> invalid) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        for (String token : text.split("[,;\\s]+")) {
+            String t = token.trim().toLowerCase(Locale.ROOT);
+            if (t.isEmpty()) continue;
+            String ext = t;
+            if (ext.startsWith("*.")) ext = ext.substring(2);
+            else if (ext.startsWith(".")) ext = ext.substring(1);
+            if (ext.length() > 20
+                    || !ext.matches("[a-z0-9]([a-z0-9-]*[a-z0-9])?")) {
+                invalid.add(t);
+            } else if (!out.contains(ext)) {
+                out.add(ext);
+            }
+        }
+        return out;
+    }
+
+    static String invalidEntriesText(List<String> invalid) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < invalid.size() && i < 3; i++) {
+            if (i > 0) sb.append("、");
+            String t = invalid.get(i);
+            sb.append(t.length() > 24 ? t.substring(0, 24) + "…" : t);
+        }
+        if (invalid.size() > 3) sb.append(" 等");
+        return sb.toString();
+    }
+
+    void renderBlock() {
+        LinearLayout pageScaffold = pageScaffold("屏蔽管理", "");
+        final Store.Settings st = this.state.store.settings;
+        this.blockHitsShown = st.blockHits;
+        LinearLayout col = this.ui.col(this);
+        col.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 4.0f));
+        TextView intro = this.ui.tv(this, "按域名、文件类型或扩展名屏蔽请求，抓包时真生效：命中的请求不发往服务器。域名屏蔽对未解密的 HTTPS 也生效（连接阶段直接拒绝）；CSS/JS/图片等按扩展名和浏览器类型标记判断，需要能看到请求路径（HTTP 或已解密 HTTPS）。", 13.0f, this.ui.sub, false);
+        intro.setLineSpacing(this.ui.dp(this, 4.0f), 1.0f);
+        col.addView(intro);
+        pageScaffold.addView(col);
+        pageScaffold.addView(switchRow2("屏蔽总开关", st.blockOn ? "已开启 · 已屏蔽 " + st.blockHits + " 次" : "关掉时下面所有屏蔽都不生效", st.blockOn, v -> { st.blockOn = v; this.state.saveSettings(); renderBlock(); }));
+        pageScaffold.addView(this.ui.sectionTitle(this, "按文件类型屏蔽"));
+        pageScaffold.addView(switchRow2("屏蔽 CSS 样式", ".css 文件和样式请求", st.blockCss, v -> { st.blockCss = v; this.state.saveSettings(); }));
+        pageScaffold.addView(switchRow2("屏蔽 JS 脚本", ".js / .mjs 文件和脚本请求", st.blockJs, v -> { st.blockJs = v; this.state.saveSettings(); }));
+        pageScaffold.addView(switchRow2("屏蔽图片", "png/jpg/gif/webp/svg/ico/avif 等和图片请求", st.blockImage, v -> { st.blockImage = v; this.state.saveSettings(); }));
+        pageScaffold.addView(switchRow2("屏蔽字体", "woff/woff2/ttf/otf/eot 和字体请求", st.blockFont, v -> { st.blockFont = v; this.state.saveSettings(); }));
+        pageScaffold.addView(switchRow2("屏蔽音视频", "mp4/webm/mp3/wav/ogg 等和音视频请求", st.blockMedia, v -> { st.blockMedia = v; this.state.saveSettings(); }));
+        pageScaffold.addView(this.ui.sectionTitle(this, "按域名 / 扩展名屏蔽"));
+        int domN = 0; for (String l : (st.blockDomains == null ? "" : st.blockDomains).split("[,\\n]")) if (!l.trim().isEmpty()) domN++;
+        pageScaffold.addView(this.ui.menuRow(this, "globe", "屏蔽域名", domN == 0 ? "未设置" : domN + " 个", () -> {
+            LinearLayout c = this.ui.col(this);
+            c.setPadding(this.ui.dp(this, 20.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 20.0f), 0);
+            final EditText input = this.ui.input(this, "每行一个域名，如 ads.example.com 或 *.example.com（子域名一起屏蔽）", st.blockDomains);
+            input.setMinLines(4); input.setGravity(48);
+            c.addView(input);
+            AlertDialog dlg = dialogBuilder().setTitle("屏蔽域名").setView(c)
+                .setNegativeButton("取消", (DialogInterface.OnClickListener) null)
+                .setPositiveButton("保存", (DialogInterface.OnClickListener) null)
+                .create();
+            dlg.setOnShowListener(d -> dlg.getButton(-1).setOnClickListener(v -> {
+                List<String> invalid = new ArrayList<>();
+                List<String> normalized = normalizeBlockDomains(
+                        input.getText().toString(), invalid);
+                if (!invalid.isEmpty()) {
+                    m574lambda$writeToUri$85$comyuezyucaptureMainActivity(
+                            "未保存：" + invalid.size() + " 条域名无效（"
+                            + invalidEntriesText(invalid)
+                            + "），改好再保存；填如 example.com、*.example.com 或 ::1");
+                    return;
+                }
+                st.blockDomains = String.join("\n", normalized);
+                if (!st.blockDomains.isEmpty()) st.blockOn = true;
+                this.state.saveSettings(); renderBlock();
+                dlg.dismiss();
+                m574lambda$writeToUri$85$comyuezyucaptureMainActivity(st.blockDomains.isEmpty() ? "域名屏蔽已清空" : "域名屏蔽已保存并开启，抓包时生效");
+            }));
+            dlg.show();
+        }));
+        pageScaffold.addView(this.ui.menuRow(this, "list", "自定义扩展名", st.blockExts == null || st.blockExts.trim().isEmpty() ? "未设置" : st.blockExts.trim(), () -> {
+            LinearLayout c = this.ui.col(this);
+            c.setPadding(this.ui.dp(this, 20.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 20.0f), 0);
+            final EditText input = this.ui.input(this, "如 json, xml, zip（逗号分隔，可带点）", st.blockExts);
+            c.addView(input);
+            AlertDialog dlg = dialogBuilder().setTitle("自定义扩展名").setView(c)
+                .setNegativeButton("取消", (DialogInterface.OnClickListener) null)
+                .setPositiveButton("保存", (DialogInterface.OnClickListener) null)
+                .create();
+            dlg.setOnShowListener(d -> dlg.getButton(-1).setOnClickListener(v -> {
+                List<String> invalid = new ArrayList<>();
+                List<String> normalized = normalizeBlockExts(
+                        input.getText().toString(), invalid);
+                if (!invalid.isEmpty()) {
+                    m574lambda$writeToUri$85$comyuezyucaptureMainActivity(
+                            "未保存：" + invalid.size() + " 条扩展名无效（"
+                            + invalidEntriesText(invalid)
+                            + "），改好再保存；填如 json, xml, zip");
+                    return;
+                }
+                st.blockExts = String.join(", ", normalized);
+                if (!st.blockExts.isEmpty()) st.blockOn = true;
+                this.state.saveSettings(); renderBlock();
+                dlg.dismiss();
+                m574lambda$writeToUri$85$comyuezyucaptureMainActivity(st.blockExts.isEmpty() ? "自定义扩展名已清空" : "扩展名屏蔽已保存并开启");
+            }));
+            dlg.show();
+        }));
+        String modeLabel = "empty".equals(st.blockMode) ? "空响应 200" : "disconnect".equals(st.blockMode) ? "断开连接" : "403 Forbidden";
+        pageScaffold.addView(this.ui.menuRow(this, "shield", "屏蔽方式", modeLabel, () -> {
+            String[] items = {"403 Forbidden", "空响应 200（页面不报错）", "断开连接"};
+            int cur = "empty".equals(st.blockMode) ? 1 : "disconnect".equals(st.blockMode) ? 2 : 0;
+            dialogBuilder().setTitle("屏蔽方式").setSingleChoiceItems(items, cur, (d, w) -> {
+                st.blockMode = w == 1 ? "empty" : w == 2 ? "disconnect" : "403";
+                this.state.saveSettings(); d.dismiss(); renderBlock();
+            }).show();
+        }));
+        LinearLayout foot = this.ui.col(this);
+        foot.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 16.0f), this.ui.dp(this, 16.0f));
+        foot.addView(this.ui.tv(this, "说明：改写规则里原有的「屏蔽请求」规则照常可用，这里是更省事的开关版。被屏蔽的请求会在记录里标注「屏蔽管理-类型/域名」。证书锁定的 App 只能看到域名，类型屏蔽对它无效，域名屏蔽有效。", 13.0f, this.ui.sub, false));
+        pageScaffold.addView(foot);
+    }
+
+    /** vc857 step-by-step keep-alive guidance. The three verifiable
+     *  items show real status; OEM autostart/background/recent-task
+     *  lock cannot be read back, so it is stated plainly instead of
+     *  being claimed as done. */
+    void mcpKeepAliveGuide() {
+        boolean notif = McpDiag.notifOn(this);
+        boolean batt = McpDiag.battFree(this);
+        boolean exact = McpDiag.exactAlarm(this);
+        McpDiag.log(this, "guide", "打开保活引导 " + McpDiag.statusSnapshot(this));
+        LinearLayout col = this.ui.col(this);
+        TextView head = this.ui.tv(this,
+            "后台连不上，绝大多数是下面没放行。逐项点开处理，回来本页状态会自动刷新。\n\n"
+                + McpKeepAlive.OEM_GUIDE_TEXT, 13.5f, this.ui.sub, false);
+        head.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 10.0f),
+            this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f));
+        head.setLineSpacing(0.0f, 1.35f);
+        col.addView(head);
+        final AlertDialog[] dlg = new AlertDialog[1];
+        col.addView(this.ui.menuRowSub(this, "alert", "通知权限",
+            notif ? "已开启✓" : "未开启✗，点此去开启", () -> {
+                dlg[0].dismiss(); McpDiag.openNotifSettings(this);
+            }));
+        col.addView(this.ui.menuRowSub(this, "activity", "忽略电池优化",
+            batt ? "已忽略✓" : "未忽略✗，点此去允许", () -> {
+                dlg[0].dismiss();
+                if (batt) showNotice("电池优化已忽略✓");
+                else McpDiag.openBatterySettings(this);
+            }));
+        col.addView(this.ui.menuRowSub(this, "clock", "精确闹钟",
+            exact ? "已允许✓" : "未允许✗，点此去开启", () -> {
+                dlg[0].dismiss();
+                if (exact) showNotice("精确闹钟已允许✓");
+                else McpDiag.openExactAlarmSettings(this);
+            }));
+        col.addView(this.ui.menuRowSub(this, "apps9",
+            "自启动+后台活动+最近任务锁定",
+            McpKeepAlive.oemDisplayName(Build.MANUFACTURER, Build.BRAND)
+                + "，点此去系统设置", () -> {
+                dlg[0].dismiss();
+                showNotice(McpDiag.openOemAutostart(this)
+                    + "：请允许自启动、后台活动，并在最近任务里锁定 YuCapture");
+            }));
+        col.addView(this.ui.menuRowSub(this, "info", "应用详情页",
+            "找不到上面入口时从这里进", () -> {
+                dlg[0].dismiss(); McpDiag.openAppDetails(this);
+            }));
+        dlg[0] = dialogBuilder().setTitle("MCP保活放行清单")
+            .setView(scrollWrap(col))
+            .setNegativeButton("关闭", null).create();
+        dlg[0].show();
+    }
+
+    /** After switching MCP on: if any verifiable item is not granted,
+     *  guide immediately instead of silently pretending keep-alive
+     *  is on. OEM three items are reminded either way via the row. */
+    void mcpGuideAfterSwitchOn() {
+        java.util.List<String> missing = McpDiag.missing(this);
+        McpDiag.log(this, "guide", "开关打开后检查 missing=" + missing.size()
+            + " " + McpDiag.statusSnapshot(this));
+        if (missing.isEmpty()) {
+            showNotice("MCP已开启，通知/电池/精确闹钟均已放行；国产手机另需自启动+后台活动+最近任务锁定（见保活行）");
+            return;
+        }
+        StringBuilder sb = new StringBuilder(
+            "MCP已开启，但下面没放行时，后台被系统冻结/杀掉就连不上：\n");
+        for (String m : missing) sb.append("· ").append(m).append('\n');
+        sb.append('\n').append(McpKeepAlive.OEM_GUIDE_TEXT);
+        // vc858: battFree=0 is THE freeze cause on Xiaomi (device
+        // log 2026-12-27). Don't bury it behind a list + "稍后":
+        // primary button fires the system battery-exemption
+        // request directly, and the title says keep-alive is NOT
+        // in effect yet instead of implying success.
+        dialogBuilder().setTitle("保活未生效：后台会被冻结连不上")
+            .setMessage(sb.toString())
+            .setPositiveButton(
+                McpDiag.battFree(this) ? "逐项去放行" : "立即允许忽略电池优化",
+                (d, w) -> {
+                    if (McpDiag.battFree(this)) mcpKeepAliveGuide();
+                    else McpDiag.openBatterySettings(this);
+                })
+            .setNeutralButton("自启动设置", (d, w) ->
+                showNotice(McpDiag.openOemAutostart(this)
+                    + "：请允许自启动、后台活动，并在最近任务里锁定 YuCapture"))
+            .setNegativeButton("稍后", null).show();
+    }
+
+    /** Persistent diagnostic log viewer: view / copy / clear. */
+    void mcpDiagDialog() {
+        String content = McpDiag.read(this);
+        if (content.trim().isEmpty())
+            content = "暂无诊断日志。开关 MCP、划掉后台、重启后这里会记录每条复活链的结果。";
+        TextView t = monoText(content.trim());
+        t.setTextIsSelectable(true);
+        t.setPadding(this.ui.dp(this, 16.0f), this.ui.dp(this, 8.0f),
+            this.ui.dp(this, 16.0f), this.ui.dp(this, 8.0f));
+        final String copyText = content;
+        dialogBuilder().setTitle("MCP诊断日志（" + McpDiag.lineCount(this) + "/200）")
+            .setView(scrollWrap(t))
+            .setPositiveButton("复制全部", (d, w) -> {
+                copy("mcp-diag", copyText);
+                showNotice("诊断日志已复制");
+            })
+            .setNeutralButton("清空", (d, w) -> {
+                McpDiag.clear(this);
+                showNotice("诊断日志已清空");
+                renderMcp();
+            })
+            .setNegativeButton("关闭", null).show();
     }
 
     void renderMcp() {
@@ -16868,7 +19048,7 @@ public final class MainActivity extends Activity {
         col.addView(space(16));
         col.addView(this.ui.tv(this, "本机地址：", 15.0f, this.ui.sub, false));
         col.addView(space(8));
-        TextView tv2 = this.ui.tv(this, str + "://127.0.0.1:18765/mcp" + (settings.mcpToken.isEmpty() ? "" : "?token=" + settings.mcpToken), 15.0f, this.ui.sub, false);
+        TextView tv2 = this.ui.tv(this, str + "://127.0.0.1:18765/mcp", 15.0f, this.ui.sub, false);
         tv2.setBackground(this.ui.round(this, 0, this.ui.line, 4.0f));
         tv2.setPadding(this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f));
         tv2.setClickable(true);
@@ -16880,12 +19060,17 @@ public final class MainActivity extends Activity {
         });
         col.addView(tv2);
         col.addView(space(14));
-        col.addView(this.ui.tv(this, "局域网地址：", 15.0f, this.ui.sub, false));
+        // vc857: with LAN listening off this address cannot connect;
+        // label it as such instead of presenting it as usable.
+        // (Default of the switch itself is unchanged.)
+        col.addView(this.ui.tv(this, McpKeepAlive.lanAddressLabel(settings.mcpLan), 15.0f, this.ui.sub, false));
         col.addView(space(8));
-        String str2 = str + "://" + lanIp + ":18765/mcp" + (settings.mcpToken.isEmpty() ? "" : "?token=" + settings.mcpToken);
-        TextView tv3 = this.ui.tv(this, str2, 15.0f, this.ui.sub, false);
-        tv3.setSingleLine(true);
-        tv3.setEllipsize(TextUtils.TruncateAt.END);
+        String str2 = str + "://" + lanIp + ":18765/mcp";
+        TextView tv3 = this.ui.tv(this, McpKeepAlive.lanAddressText(str2, settings.mcpLan), 15.0f, this.ui.sub, false);
+        if (settings.mcpLan) {
+            tv3.setSingleLine(true);
+            tv3.setEllipsize(TextUtils.TruncateAt.END);
+        }
         tv3.setBackground(this.ui.round(this, 0, this.ui.line, 4.0f));
         tv3.setPadding(this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f));
         tv3.setClickable(true);
@@ -16898,10 +19083,10 @@ public final class MainActivity extends Activity {
         col.addView(tv3);
         col.addView(space(16));
         LinearLayout row = this.ui.row(this);
-        TextView tv4 = this.ui.tv(this, "MCP令牌", 15.0f, this.ui.accent, true);
+        TextView tv4 = this.ui.tv(this, "MCP令牌（可选，默认不用）", 15.0f, this.ui.accentText, true);
         tv4.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.0f));
         row.addView(tv4);
-        TextView tv5 = this.ui.tv(this, "生成令牌", 14.0f, this.ui.accent, false);
+        TextView tv5 = this.ui.tv(this, "生成令牌（可选）", 14.0f, this.ui.accentText, false);
         tv5.setClickable(true);
         tv5.setOnClickListener(new View.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda493
             @Override // android.view.View.OnClickListener
@@ -16912,34 +19097,46 @@ public final class MainActivity extends Activity {
         row.addView(tv5);
         col.addView(row);
         col.addView(space(6));
-        TextView tv6 = this.ui.tv(this, "写工具需令牌。令牌明文存入配置时不要提交到版本控制。", 13.5f, this.ui.sub, false);
+        TextView tv6 = this.ui.tv(this, "默认免令牌直连，地址里不带令牌。只有你自己生成/填写令牌后才校验，清空即恢复免令牌。", 13.5f, this.ui.sub, false);
         tv6.setLineSpacing(0.0f, 1.35f);
         col.addView(tv6);
         col.addView(space(8));
-        TextView tv7 = this.ui.tv(this, "\"Authorization\": \"Bearer 您的令牌\"", 15.0f, this.ui.sub, false);
+        TextView tv7 = this.ui.tv(this, settings.mcpToken.isEmpty()?"免令牌：直接填上方地址即可连接":"已设令牌：请求头 Authorization: Bearer <令牌>", 15.0f, this.ui.sub, false);
         tv7.setBackground(this.ui.round(this, 0, this.ui.line, 4.0f));
         tv7.setPadding(this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 12.0f));
         col.addView(tv7);
         col.addView(space(14));
         int disN=0; for(String d:(settings.mcpDisabledTools==null?"":settings.mcpDisabledTools).split(",")) if(!d.trim().isEmpty()) disN++;
-        TextView tv8 = this.ui.tv(this, "状态：" + (z ? "运行中" : "未开启") + "。" + (disN==0?"全部 22 个工具可用":"已禁用 "+disN+" 个工具，其余可用") + "（写工具需令牌）。", 13.5f, this.ui.sub, false);
+        TextView tv8 = this.ui.tv(this, "状态：" + (z ? "运行中" : "未开启") + "。" + (disN==0?"全部 22 个工具可用":"已禁用 "+disN+" 个工具，其余可用") + (settings.mcpToken.isEmpty()?"（免令牌直连）。":"（已设令牌，连接需带令牌）。"), 13.5f, this.ui.sub, false);
         tv8.setLineSpacing(0.0f, 1.35f);
         col.addView(tv8);
         col.addView(space(14));
-        col.addView(this.ui.tv(this, "URL可选参数：", 15.0f, this.ui.sub, false));
+        col.addView(this.ui.tv(this, "连接方式：", 15.0f, this.ui.sub, false));
         col.addView(space(6));
-        TextView tv9 = this.ui.tv(this, "?token=您的令牌（不方便设置请求头时可用，仍建议优先用 Authorization）", 13.5f, this.ui.sub, false);
+        TextView tv9 = this.ui.tv(this, "RikkaHub 里选 Streamable HTTP，填本机地址直接连，不用填令牌、不用加请求头。", 13.5f, this.ui.sub, false);
         tv9.setLineSpacing(0.0f, 1.35f);
         col.addView(tv9);
         pageScaffold.addView(switchRow2("MCP服务开关", z?"运行中 · 18765 端口，关掉立即停":"关掉时其他软件连不上，打开立即监听 18765", z, v->{ if(v!=this.state.mcpServer.running) m432lambda$renderMcp$610$comyuezyucaptureMainActivity(settings,str,lanIp,null); }));
         pageScaffold.addView(col);
-        pageScaffold.addView(switchRow("局域网监听（重启 MCP 生效，必须设令牌）", settings.mcpLan, new Consumer() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda494
+        // vc857: subtitle is the REAL verifiable three-item status
+        // (was hard-coded "已开启" even when nothing was granted -
+        // the main reason a real device silently never revived).
+        // Tap opens the step-by-step guidance list.
+        pageScaffold.addView(this.ui.menuRowSub(this,"shield","MCP保活（开机自启+常驻）",McpDiag.subtitle(this),()->mcpKeepAliveGuide()));
+        pageScaffold.addView(this.ui.menuRowSub(this,"clock","精确闹钟（被杀后自动复活）",McpDiag.exactAlarm(this)?"已允许✓":"未允许✗，点此去系统设置开启，不开则后台被杀后拉不回来",()->{
+            McpDiag.openExactAlarmSettings(this);
+        }));
+        pageScaffold.addView(this.ui.menuRowSub(this,"apps9","自启动与后台活动（"+McpKeepAlive.oemDisplayName(Build.MANUFACTURER,Build.BRAND)+"）","国产ROM必开三件事：自启动+后台活动+最近任务锁定，点此去系统设置",()->{
+            showNotice(McpDiag.openOemAutostart(this)+"：请允许自启动、后台活动，并在最近任务里锁定 YuCapture");
+        }));
+        pageScaffold.addView(this.ui.menuRowSub(this,"info","MCP诊断日志",McpDiag.lineCount(this)+" 条（最多200条）· 连不上时点此查看/复制发给开发者",()->mcpDiagDialog()));
+        pageScaffold.addView(switchRow("局域网监听（切换自动重启，无令牌时局域网内都能连）", settings.mcpLan, new Consumer() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda494
             @Override // java.util.function.Consumer
             public final void accept(Object obj) {
                 MainActivity.this.m427lambda$renderMcp$605$comyuezyucaptureMainActivity(settings, (Boolean) obj);
             }
         }));
-        pageScaffold.addView(this.ui.menuRow(this, "key", "访问令牌（Bearer）", settings.mcpToken.isEmpty() ? "未设置" : "已设置（点此查看/更换）", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda495
+        pageScaffold.addView(this.ui.menuRow(this, "key", "访问令牌（可选）", settings.mcpToken.isEmpty() ? "未设置 · 免令牌直连" : "已设置（点此查看/更换/清空）", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda495
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m430lambda$renderMcp$608$comyuezyucaptureMainActivity(settings);
@@ -16955,7 +19152,7 @@ public final class MainActivity extends Activity {
         pageScaffold.addView(this.ui.menuRow(this,"info","服务状态",z?"运行中 · 端口 18765":"未开启",()->renderMcp()));
         pageScaffold.addView(this.ui.menuRow(this,"plane","抓包状态",this.state.capturing?"抓包中（"+this.state.mode+"）":"未抓包",()->renderMcp()));
         pageScaffold.addView(this.ui.menuRow(this,"apps9","指定应用",settings.captureAllApps?"全部应用":(settings.appsExcludeMode?"排除 ":"仅抓 ")+settings.selectedApps.size()+" 个",()->gotoPage("apps")));
-        pageScaffold.addView(this.ui.menuRow(this,"globe","代理端口",String.valueOf(settings.proxyPort),this::portDialog));
+        pageScaffold.addView(this.ui.menuRow(this,"globe","代理端口",proxyPortLabel(),this::portDialog));
         pageScaffold.addView(this.ui.sectionTitle(this,"工具清单（其他软件可调用）"));
         String[][] toolGroups={
             {"看状态","status,health,cert_status,get_apps,proxy_status,stats"},
@@ -16976,7 +19173,7 @@ public final class MainActivity extends Activity {
                 showNotice(gg[0]+(on?" 已开启":" 已关闭，调用会被拒绝"));
             }));
         }
-        TextView gate=this.ui.tv(this,"关掉的分组调用会被拒绝；写工具另需 MCP 令牌。",13.0f,this.ui.sub,false);
+        TextView gate=this.ui.tv(this,"关掉的分组调用会被拒绝。",13.0f,this.ui.sub,false);
         gate.setPadding(this.ui.dp(this,16.0f),this.ui.dp(this,8.0f),this.ui.dp(this,16.0f),0);
         pageScaffold.addView(gate);
         pageScaffold.addView(this.ui.sectionTitle(this,"调用日志"));
@@ -16996,17 +19193,17 @@ public final class MainActivity extends Activity {
 
     /* renamed from: lambda$renderMcp$599$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m421lambda$renderMcp$599$comyuezyucaptureMainActivity(String str) {
-        copy("mcp", str + "://127.0.0.1:18765/mcp" + (this.state.store.settings.mcpToken.isEmpty() ? "" : "?token=" + this.state.store.settings.mcpToken));
+        copy("mcp", str + "://127.0.0.1:18765/mcp");
     }
 
     /* renamed from: lambda$renderMcp$600$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m422lambda$renderMcp$600$comyuezyucaptureMainActivity() {
-        dialogBuilder().setTitle("MCP服务").setMessage("将本机地址添加到 AI 助手的 MCP 配置中即可只读查询抓包记录。设置令牌后请求需带 Authorization: Bearer <令牌>。局域网监听开启时必须设令牌。").setPositiveButton("好", (DialogInterface.OnClickListener) null).show();
+        dialogBuilder().setTitle("MCP服务").setMessage("将本机地址添加到 AI 助手的 MCP 配置中即可查询抓包记录、调用工具。默认免令牌直连；只有你自己设置了令牌时才需要带 Authorization: Bearer <令牌>。").setPositiveButton("好", (DialogInterface.OnClickListener) null).show();
     }
 
     /* renamed from: lambda$renderMcp$601$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m423lambda$renderMcp$601$comyuezyucaptureMainActivity(String str, View view) {
-        copy("mcp", str + "://127.0.0.1:18765/mcp" + (this.state.store.settings.mcpToken.isEmpty() ? "" : "?token=" + this.state.store.settings.mcpToken));
+        copy("mcp", str + "://127.0.0.1:18765/mcp");
     }
 
     /* renamed from: lambda$renderMcp$602$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -17032,13 +19229,16 @@ public final class MainActivity extends Activity {
     /* synthetic */ void m427lambda$renderMcp$605$comyuezyucaptureMainActivity(Store.Settings settings, Boolean bool) {
         settings.mcpLan = bool.booleanValue();
         this.state.saveSettings();
+        boolean wasRunning=this.state.mcpServer.running; restartMcpIfRunning();
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity((bool.booleanValue()?"局域网监听已开启":"局域网监听已关闭，仅本机可连")+(wasRunning?"，MCP 已自动重启生效":""));
+        renderMcp();
     }
 
     /* renamed from: lambda$renderMcp$608$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m430lambda$renderMcp$608$comyuezyucaptureMainActivity(final Store.Settings settings) {
         LinearLayout col = this.ui.col(this);
         col.setPadding(this.ui.dp(this, 20.0f), this.ui.dp(this, 8.0f), this.ui.dp(this, 20.0f), 0);
-        final EditText input = this.ui.input(this, "令牌（留空且未设设备令牌时仅本机免校验）", settings.mcpToken);
+        final EditText input = this.ui.input(this, "令牌（可选，留空=免令牌直连）", settings.mcpToken);
         col.addView(input);
         dialogBuilder().setTitle("MCP 访问令牌").setView(col).setNeutralButton("随机生成", new DialogInterface.OnClickListener() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda234
             @Override // android.content.DialogInterface.OnClickListener
@@ -17064,7 +19264,8 @@ public final class MainActivity extends Activity {
         settings.mcpToken = sb.toString();
         this.state.saveSettings();
         copy("mcp-token", settings.mcpToken);
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已生成并复制令牌，请求头 Authorization: Bearer <令牌>" + (this.state.mcpServer.running ? "，重启 MCP 服务后生效" : ""));
+        boolean wasRunning=this.state.mcpServer.running; restartMcpIfRunning();
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已生成并复制令牌，请求头 Authorization: Bearer <令牌>" + (wasRunning ? "，MCP 已自动重启生效" : ""));
         renderMcp();
     }
 
@@ -17072,7 +19273,8 @@ public final class MainActivity extends Activity {
     /* synthetic */ void m429lambda$renderMcp$607$comyuezyucaptureMainActivity(Store.Settings settings, EditText editText, DialogInterface dialogInterface, int i) {
         settings.mcpToken = editText.getText().toString().trim();
         this.state.saveSettings();
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity((settings.mcpToken.isEmpty() ? "已清空令牌（仅本机可用）" : "令牌已保存") + (this.state.mcpServer.running ? "，重启 MCP 服务后生效" : ""));
+        boolean wasRunning=this.state.mcpServer.running; restartMcpIfRunning();
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity((settings.mcpToken.isEmpty() ? "已清空令牌，免令牌直连" : "令牌已保存") + (wasRunning ? "，MCP 已自动重启生效" : ""));
         renderMcp();
     }
 
@@ -17091,28 +19293,44 @@ public final class MainActivity extends Activity {
     /* renamed from: lambda$renderMcp$610$com-yuez-yucapture-MainActivity, reason: not valid java name */
     /* synthetic */ void m432lambda$renderMcp$610$comyuezyucaptureMainActivity(Store.Settings settings, String str, String str2, View view) {
         if (this.state.mcpServer.running) {
+            this.state.prefs().edit().putBoolean("mcpOn",false).commit();
+            McpBootReceiver.cancelWatchdog(this); // cancels alarm + job
             this.state.mcpServer.stop();
-            this.state.prefs().edit().putBoolean("mcpOn",false).apply();
+            McpDiag.log(this,"ui","用户关闭 MCP 开关，双链已取消");
             m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已关闭");
             this.state.store.log("MCP 服务关闭");
+            renderMcp();
         } else {
-            if (settings.mcpLan && settings.mcpToken.isEmpty()) {
-                m574lambda$writeToUri$85$comyuezyucaptureMainActivity("局域网监听必须先设置访问令牌");
-                return;
-            }
             try {
-                this.state.mcpServer.start(18765);this.state.prefs().edit().putBoolean("mcpOn",true).apply();
-                StringBuilder append = new StringBuilder().append("已开启 ").append(str).append("://");
-                if (!settings.mcpLan) {
-                    str2 = "127.0.0.1";
-                }
-                m574lambda$writeToUri$85$comyuezyucaptureMainActivity(append.append(str2).append(":18765/mcp").toString());
+                this.state.prefs().edit().putBoolean("mcpOn",true).commit();
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != 0) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 14);
+                boolean accepted = McpService.start(this);
+                this.state.mcpServer.start(18765);
+                // Arm BOTH revival chains right away (watchdog alarm
+                // + persisted 15min job), not only after first tick.
+                McpBootReceiver.scheduleWatchdog(this);
+                McpDiag.log(this,"ui","用户打开 MCP 开关 accepted="+accepted
+                    +" running="+this.state.mcpServer.running
+                    +" lan="+settings.mcpLan
+                    +" "+McpDiag.statusSnapshot(this));
                 this.state.store.log("MCP 服务开启 lan=" + settings.mcpLan);
+                renderMcp();
+                // vc857: check notification/battery/exact-alarm now
+                // and guide if not granted, instead of claiming
+                // keep-alive is on. (Address is on the page itself.)
+                mcpGuideAfterSwitchOn();
             } catch (Exception e) {
+                // Roll back the optimistic mcpOn=true: otherwise the
+                // watchdog keeps reviving a service the user just saw
+                // fail to start and believes is off.
+                this.state.prefs().edit().putBoolean("mcpOn",false).commit();
+                McpBootReceiver.cancelWatchdog(this);
+                try { McpService.stop(this); } catch (Exception ignored) {}
+                McpDiag.log(this,"ui","打开 MCP 开关失败 "+McpDiag.err(e));
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("开启失败：" + errText(e));
+                renderMcp();
             }
         }
-        renderMcp();
     }
 
     void renderEnhance() {
@@ -17329,10 +19547,10 @@ public final class MainActivity extends Activity {
                 return;
             }
             pageScaffold.addView(this.ui.sectionTitle(this, "服务端证书"));
-            TextView tv4 = this.ui.tv(this, "已导入服务端证书（.p12）。开启下方开关并重启 MCP 服务后，MCP 地址变为 https://…:18765/mcp，客户端需信任该证书。", 13.0f, this.ui.sub, false);
+            TextView tv4 = this.ui.tv(this, "已导入服务端证书（.p12）。开启下方开关后 MCP 自动重启，地址变为 https://…:18765/mcp，客户端需信任该证书。", 13.0f, this.ui.sub, false);
             tv4.setPadding(this.ui.dp(this, 16.0f), 0, this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f));
             pageScaffold.addView(tv4);
-            pageScaffold.addView(switchRow("MCP HTTPS（重启 MCP 生效）", this.state.store.settings.mcpHttps, new Consumer() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda154
+            pageScaffold.addView(switchRow("MCP HTTPS（切换自动重启）", this.state.store.settings.mcpHttps, new Consumer() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda154
                 @Override // java.util.function.Consumer
                 public final void accept(Object obj) {
                     MainActivity.this.m514lambda$renderSslCert$622$comyuezyucaptureMainActivity((Boolean) obj);
@@ -17364,7 +19582,7 @@ public final class MainActivity extends Activity {
         TextView tv5 = ui.tv(this, str, 13.0f, this.ui.sub, false);
         tv5.setPadding(this.ui.dp(this, 16.0f), 0, this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f));
         pageScaffold.addView(tv5);
-        pageScaffold.addView(this.ui.menuRow(this, "export", "导入客户端证书 (.p12)", "", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda157
+        pageScaffold.addView(this.ui.menuRow(this, "download", "导入客户端证书 (.p12)", "", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda157
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m518lambda$renderSslCert$626$comyuezyucaptureMainActivity();
@@ -17388,7 +19606,7 @@ public final class MainActivity extends Activity {
         TextView tv6 = ui2.tv(this, str2, 13.0f, this.ui.sub, false);
         tv6.setPadding(this.ui.dp(this, 16.0f), 0, this.ui.dp(this, 16.0f), this.ui.dp(this, 6.0f));
         pageScaffold.addView(tv6);
-        pageScaffold.addView(this.ui.menuRow(this, "export", "导入上游信任 CA (.crt)", "", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda159
+        pageScaffold.addView(this.ui.menuRow(this, "download", "导入上游信任 CA (.crt)", "", new Runnable() { // from class: com.yuez.yucapture.MainActivity$$ExternalSyntheticLambda159
             @Override // java.lang.Runnable
             public final void run() {
                 MainActivity.this.m521lambda$renderSslCert$629$comyuezyucaptureMainActivity();
@@ -17429,7 +19647,8 @@ public final class MainActivity extends Activity {
     /* synthetic */ void m514lambda$renderSslCert$622$comyuezyucaptureMainActivity(Boolean bool) {
         this.state.store.settings.mcpHttps = bool.booleanValue();
         this.state.saveSettings();
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(bool.booleanValue() ? "MCP 将以 HTTPS 启动（重启 MCP 生效）" : "MCP 已切回 HTTP（重启 MCP 生效）");
+        boolean wasRunning=this.state.mcpServer.running; restartMcpIfRunning();
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity((bool.booleanValue() ? "MCP 已切到 HTTPS" : "MCP 已切回 HTTP")+(wasRunning?"，已自动重启生效":"，下次开启 MCP 生效"));
     }
 
     /* renamed from: lambda$renderSslCert$623$com-yuez-yucapture-MainActivity, reason: not valid java name */
@@ -17456,7 +19675,8 @@ public final class MainActivity extends Activity {
         this.state.store.settings.mcpHttps = false;
         this.state.saveSettings();
         this.state.loadSslCerts();
-        m574lambda$writeToUri$85$comyuezyucaptureMainActivity("已移除");
+        boolean wasRunning=this.state.mcpServer.running; restartMcpIfRunning();
+        m574lambda$writeToUri$85$comyuezyucaptureMainActivity(wasRunning?"已移除，MCP 已自动重启为 HTTP":"已移除");
         renderSslCert();
     }
 
@@ -17514,53 +19734,52 @@ public final class MainActivity extends Activity {
 
     // Replay tasks (ProxyPin replay reference, independent impl):
     // persisted request sets, tap to rerun, long-press to delete.
+    // Encoding/caps/corruption handling live in core ReplayTasks.
+    private final java.util.concurrent.atomic.AtomicBoolean replayRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     void saveReplayTask(java.util.List<Record> src,int ok){
         try{
-            StringBuilder e=new StringBuilder();
-            e.append(new java.text.SimpleDateFormat("MM-dd HH:mm").format(new java.util.Date()))
-             .append('\u0001').append(src.size()).append('\u0001').append(ok);
-            for(Record r:src){
-                StringBuilder hd=new StringBuilder();
-                for(String[] h:r.reqHeaders){if(hd.length()>0)hd.append('\n');hd.append(h[0]).append(": ").append(h[1]);}
-                byte[] b=r.reqBody==null?new byte[0]:r.reqBody;
-                String body=b.length<=262144?java.util.Base64.getEncoder().encodeToString(b):"";
-                e.append('\u0003').append(r.method).append('\u0004').append(r.url).append('\u0004')
-                 .append(java.util.Base64.getEncoder().encodeToString(hd.toString().getBytes("UTF-8")))
-                 .append('\u0004').append(body);
-            }
+            String entry=ReplayTasks.encode(src,ok,
+                new java.text.SimpleDateFormat("MM-dd HH:mm").format(new java.util.Date()));
             String all=this.state.prefs().getString("replayTasks","");
-            java.util.List<String> parts=new java.util.ArrayList<>();
-            parts.add(e.toString());
-            for(String q:all.split("\u0002")){if(!q.isEmpty()&&parts.size()<20)parts.add(q);}
-            this.state.prefs().edit().putString("replayTasks",String.join("\u0002",parts)).apply();
+            this.state.prefs().edit()
+                .putString("replayTasks",ReplayTasks.prepend(all,entry)).apply();
         }catch(Exception ignored){}
     }
     void rerunReplayTask(String entry){
-        String[] reqs=entry.split("\u0003");
-        if(reqs.length<2){showNotice("任务为空");return;}
-        confirm("重放任务","按原顺序重放 "+(reqs.length-1)+" 条请求？新记录会出现在列表中。",()->{
-            showNotice("重放任务运行中 0/"+(reqs.length-1));
+        ReplayTasks.Task task=ReplayTasks.decode(entry);
+        if(task.reqs.isEmpty()){showNotice("任务为空");return;}
+        if(replayRunning.get()){showNotice("已有重放任务在运行，等它跑完");return;}
+        confirm("重放任务","按原顺序重放 "+task.reqs.size()+" 条请求？新记录会出现在列表中。",()->{
+            if(!replayRunning.compareAndSet(false,true)){
+                showNotice("已有重放任务在运行，等它跑完");return;
+            }
+            showNotice("重放任务运行中 0/"+task.reqs.size());
             new Thread(()->{
-                int ok=0;
-                for(int i=1;i<reqs.length;i++){
-                    String[] f=reqs[i].split("\u0004",-1);
-                    if(f.length<4)continue;
-                    java.util.List<String[]> hd=new java.util.ArrayList<>();
-                    try{String hs=new String(java.util.Base64.getDecoder().decode(f[2]),"UTF-8");
-                        for(String line:hs.split("\n")){int c=line.indexOf(": ");
-                            if(c>0)hd.add(new String[]{line.substring(0,c),line.substring(c+2)});}
-                    }catch(Exception ignored){}
-                    byte[] body=new byte[0];
-                    try{if(!f[3].isEmpty())body=java.util.Base64.getDecoder().decode(f[3]);}catch(Exception ignored){}
-                    Record send=Sender.send(this.state.store,f[0],f[1],hd,body,
-                        (this.state.capturing&&"VPN".equals(this.state.mode))?this.state.vpnProtector:null,
-                        this.state.proxy.senderFactory());
-                    if(send.statusCode>0)ok++;
-                    final int done=i,okF=ok;
-                    postAlive(()->showNotice("重放任务运行中 "+done+"/"+(reqs.length-1)));
-                    if(i==reqs.length-1)postAlive(()->showNotice("重放任务完成：成功 "+okF+"/"+(reqs.length-1)));
+                int ok=0,skipped=0,done=0;
+                try{
+                    for(ReplayTasks.Req q:task.reqs){
+                        done++;
+                        if(q.oversize||q.corrupt){skipped++;continue;}
+                        try{
+                            Record send=Sender.send(this.state.store,q.method,q.url,q.headers,q.body,
+                                (this.state.capturing&&"VPN".equals(this.state.mode))?this.state.vpnProtector:null,
+                                this.state.proxy.senderFactory());
+                            if(send!=null&&send.statusCode>0)ok++;
+                        }catch(Exception ignored){
+                            // One bad record must not kill the whole task
+                            // (the final notice never arrived before).
+                        }
+                        final int doneF=done;
+                        postAlive(()->showNotice("重放任务运行中 "+doneF+"/"+task.reqs.size()));
+                    }
+                }finally{
+                    replayRunning.set(false);
+                    final int okF=ok,skipF=skipped;
+                    postAlive(()->showNotice("重放任务完成：成功 "+okF+"/"+task.reqs.size()
+                        +(skipF>0?"，跳过 "+skipF+" 条（过大/损坏）":"")));
                 }
-            }).start();
+            },"yc-replay").start();
         });
     }
     void renderToolbox() {
@@ -17572,10 +19791,10 @@ public final class MainActivity extends Activity {
         final EditText input = this.ui.input(this,"输入文本","");
         input.setMinLines(3);input.setGravity(48);
         body.addView(input);
-        final EditText key = this.ui.input(this,"AES 密钥（16/24/32 字符，ECB/PKCS5）","");
+        final EditText key = this.ui.input(this,"密钥/参数框：AES密钥 · 正则表达式 · 行模式(sort等) · JS测试Body","");
         key.setSingleLine(true);
         body.addView(space(8));body.addView(key);
-        final TextView out = monoText("");
+        final TextView out = monoText("计算结果将显示在这里");out.setTextColor(this.ui.sub);
         out.setPadding(this.ui.dp(this,12.0f),this.ui.dp(this,12.0f),this.ui.dp(this,12.0f),this.ui.dp(this,12.0f));
         out.setBackground(this.ui.round(this,this.ui.chip,0,8.0f));
         String[][] tools={
@@ -17583,6 +19802,7 @@ public final class MainActivity extends Activity {
             {"Hex 编码","hexe"},{"Hex 解码","hexd"},{"MD5","md5"},{"SHA-256","sha256"},
             {"AES 加密","aese"},{"AES 解密","aesd"},
             {"时间戳→日期","ts"},{"JSON 格式化","json"},{"Unicode 转义","uni"},{"生成二维码","qr"},{"正则测试","regex"},{"文本对比","diff"},{"XML 格式化","xml"},{"证书 Hash","certhash"},{"文本行处理","lines"},{"JavaScript 运行","jsrun"}};
+        final int[] toolGen = {0};
         LinearLayout grid = this.ui.col(this);
         for(int i=0;i<tools.length;i+=3){
             LinearLayout row=this.ui.row(this);
@@ -17591,7 +19811,23 @@ public final class MainActivity extends Activity {
                 TextView chip=this.ui.chipView(this,t[0],false);
                 chip.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1.0f));
                 chip.setGravity(17);
-                chip.setOnClickListener(v->{if(t[1].equals("qr"))showQr(input.getText().toString());else out.setText(toolRun(t[1],input.getText().toString(),key.getText().toString()));});
+                chip.setOnClickListener(v->{
+                    if(t[1].equals("qr")){showQr(input.getText().toString());return;}
+                    final String inText=input.getText().toString();
+                    final String keyText=key.getText().toString();
+                    // Large pastes (hash/base64/diff/js) froze the UI
+                    // thread; run big inputs off-thread.
+                    // Generation guard: a slow large-input result used
+                    // to overwrite a newer tool's result when it landed.
+                    final int gen = ++toolGen[0];
+                    if(inText.length()>20000||t[1].equals("jsrun")){
+                        out.setTextColor(this.ui.sub);out.setText("计算中…");
+                        new Thread(()->{
+                            final String res=toolRun(t[1],inText,keyText);
+                            postAlive(()->{if(gen==toolGen[0]){out.setTextColor(this.ui.text);out.setText(res);}});
+                        },"yc-tool").start();
+                    }else{out.setTextColor(this.ui.text);out.setText(toolRun(t[1],inText,keyText));}
+                });
                 row.addView(chip);
             }
             grid.addView(row);
@@ -17599,26 +19835,30 @@ public final class MainActivity extends Activity {
         body.addView(space(10));body.addView(grid);
         body.addView(space(10));body.addView(out);
         TextView copyBtn=this.ui.chipView(this,"复制结果",true);
-        copyBtn.setOnClickListener(v->copy("toolbox",out.getText().toString()));
+        copyBtn.setOnClickListener(v->{String o=out.getText().toString();if(o.isEmpty()||o.equals("计算结果将显示在这里")){showNotice("还没有计算结果，先点一个工具");return;}copy("toolbox",o);});
         body.addView(space(8));body.addView(copyBtn);
-        body.addView(this.ui.sectionTitle(this,"重放任务（批量重放后自动保存，点按再跑，长按删除）"));
+        {View _st=this.ui.sectionTitle(this,"重放任务（批量重放后自动保存，点按再跑，长按删除）");_st.setPadding(0,this.ui.dp(this,16),0,this.ui.dp(this,4));body.addView(_st);}
         String replayAll=this.state.prefs().getString("replayTasks","");
         if(replayAll.isEmpty())body.addView(this.ui.tv(this,"暂无任务：在请求列表溢出菜单用「批量重放当前列表」后会出现在这里",13,this.ui.sub,false));
-        for(String entry:replayAll.split("\u0002")){
-            if(entry.isEmpty())continue;
-            String[] head=entry.split("\u0003")[0].split("\u0001",-1);
-            String label=(head.length>=3?head[0]+" · "+head[1]+" 条 · 成功 "+head[2]:"重放任务");
-            String firstUrl="";
-            String[] rq=entry.split("\u0003");
-            if(rq.length>1){String[] f=rq[1].split("\u0004",-1);if(f.length>1)firstUrl=f[0]+" "+f[1];}
+        for(String entry:ReplayTasks.entries(replayAll)){
+            ReplayTasks.Task task=ReplayTasks.decode(entry);
+            String label=task.label+" · "+task.count+" 条 · 成功 "+task.ok
+                +(task.skipped>0?" · 跳过 "+task.skipped:"");
+            String firstUrl=task.reqs.isEmpty()?""
+                :task.reqs.get(0).method+" "+task.reqs.get(0).url;
             TextView trow=this.ui.chipView(this,label+(firstUrl.isEmpty()?"":"\n"+firstUrl),false);
             trow.setGravity(3);
             final String capEntry=entry;
             trow.setOnClickListener(v->rerunReplayTask(capEntry));
             trow.setOnLongClickListener(v->{
                 StringBuilder sb3=new StringBuilder();
+                boolean removedOne=false;
                 for(String q:this.state.prefs().getString("replayTasks","").split("\u0002")){
-                    if(q.isEmpty()||q.equals(capEntry))continue;
+                    // Identical tasks: delete only the one long-pressed.
+                    if(q.isEmpty()||(!removedOne&&q.equals(capEntry))){
+                        if(q.equals(capEntry))removedOne=true;
+                        continue;
+                    }
                     if(sb3.length()>0)sb3.append("\u0002");sb3.append(q);
                 }
                 this.state.prefs().edit().putString("replayTasks",sb3.toString()).apply();
@@ -17626,28 +19866,54 @@ public final class MainActivity extends Activity {
             });
             body.addView(space(6));body.addView(trow);
         }
-        body.addView(this.ui.sectionTitle(this,"Hosts 映射（每行：IP 域名，# 注释）"));
+        {View _st=this.ui.sectionTitle(this,"Hosts 映射（每行：IP 域名，# 注释）");_st.setPadding(0,this.ui.dp(this,16),0,this.ui.dp(this,4));body.addView(_st);}
         final EditText hosts=this.ui.input(this,"1.2.3.4 example.com",this.state.store.settings.hostsText==null?"":this.state.store.settings.hostsText);
         hosts.setMinLines(4);hosts.setGravity(48);
         body.addView(hosts);
         TextView saveHosts=this.ui.chipView(this,"保存 Hosts（直连时优先于 DNS，SNI 仍用原域名）",true);
         saveHosts.setOnClickListener(v->{
-            this.state.store.settings.hostsText=hosts.getText().toString();
-            this.state.saveSettings();showNotice("Hosts 已保存，下一次连接生效");
+            String text=hosts.getText().toString();
+            int bad=0,good=0;
+            for(String line:text.split("\n")){
+                String s=line.trim();
+                int hash=s.indexOf('#');if(hash>=0)s=s.substring(0,hash).trim();
+                if(s.isEmpty())continue;
+                String[] parts=s.split("\\s+");
+                boolean ipOk=parts.length>=2;
+                if(ipOk){
+                    String ip=parts[0];
+                    ipOk=ip.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")||ip.contains(":");
+                    if(ipOk&&ip.contains(".")){
+                        for(String oct:ip.split("\\."))
+                            if(Integer.parseInt(oct)>255)ipOk=false;
+                    }
+                }
+                if(ipOk)good++;else bad++;
+            }
+            this.state.store.settings.hostsText=text;
+            this.state.saveSettings();
+            showNotice(bad>0?"Hosts 已保存（"+good+" 条有效，"+bad+" 行格式不对已忽略），下一次连接生效"
+                :"Hosts 已保存（"+good+" 条），下一次连接生效");
         });
         body.addView(space(8));body.addView(saveHosts);
-        body.addView(this.ui.sectionTitle(this,"环境切换（API 环境变量多套切换）"));
+        {View _st=this.ui.sectionTitle(this,"环境切换（API 环境变量多套切换）");_st.setPadding(0,this.ui.dp(this,16),0,this.ui.dp(this,4));body.addView(_st);}
         final EditText envName=this.ui.input(this,"环境名（如 测试/生产）","");
         envName.setSingleLine(true);body.addView(envName);
         TextView saveEnv=this.ui.chipView(this,"把当前环境变量存为一套",true);
         saveEnv.setOnClickListener(v->{
-            String name=envName.getText().toString().trim();
+            String name=envName.getText().toString().trim()
+                .replace("\u0001","").replace("\u0002","")
+                .replace("\n","").replace("\r","");
             if(name.isEmpty()){showNotice("先填环境名");return;}
+            if(name.length()>64)name=name.substring(0,64);
             String cur=this.state.prefs().getString("apiEnv","");
+            if(cur.length()>65536){showNotice("环境变量太长（超过 64K），先删减再存");return;}
             String all=this.state.prefs().getString("apiEnvProfiles","");
             StringBuilder sb=new StringBuilder();
+            int keptProfiles=0;
             for(String part:all.split("\u0002")){
                 if(part.isEmpty()||part.startsWith(name+"\u0001"))continue;
+                if(++keptProfiles>19)continue; // cap 20 profiles total
                 if(sb.length()>0)sb.append("\u0002");sb.append(part);
             }
             if(sb.length()>0)sb.append("\u0002");
@@ -17663,7 +19929,23 @@ public final class MainActivity extends Activity {
             final String name=part.substring(0,sep),vars=part.substring(sep+1);
             TextView row=this.ui.chipView(this,(name.equals(active)?"● ":"○ ")+name+"（点按切换，长按删除）",name.equals(active));
             row.setOnClickListener(v->{
-                this.state.prefs().edit().putString("apiEnv",vars).putString("apiEnvActive",name).apply();
+                // Unsaved edits to the active env used to vanish on
+                // switch (apiEnv overwritten, profile kept the old
+                // copy, ● still claimed it was current). Write the
+                // current vars back into the active profile first.
+                String curActive=this.state.prefs().getString("apiEnvActive","");
+                String curVars=this.state.prefs().getString("apiEnv","");
+                String allP=this.state.prefs().getString("apiEnvProfiles","");
+                StringBuilder sbP=new StringBuilder();
+                for(String q:allP.split("\u0002")){
+                    if(q.isEmpty())continue;
+                    if(sbP.length()>0)sbP.append("\u0002");
+                    if(!curActive.isEmpty()&&q.startsWith(curActive+"\u0001"))
+                        sbP.append(curActive).append("\u0001").append(curVars);
+                    else sbP.append(q);
+                }
+                this.state.prefs().edit().putString("apiEnvProfiles",sbP.toString())
+                    .putString("apiEnv",vars).putString("apiEnvActive",name).apply();
                 showNotice("已切换环境："+name);renderToolbox();
             });
             row.setOnLongClickListener(v->{
@@ -17673,14 +19955,20 @@ public final class MainActivity extends Activity {
                     if(q.isEmpty()||q.startsWith(name+"\u0001"))continue;
                     if(sb2.length()>0)sb2.append("\u0002");sb2.append(q);
                 }
-                this.state.prefs().edit().putString("apiEnvProfiles",sb2.toString()).apply();
+                android.content.SharedPreferences.Editor ed=this.state.prefs().edit()
+                    .putString("apiEnvProfiles",sb2.toString());
+                // Deleting the active env must clear the active marker,
+                // else UI shows no ● yet vars stay "current" unnamed.
+                if(name.equals(this.state.prefs().getString("apiEnvActive","")))
+                    ed.putString("apiEnvActive","");
+                ed.apply();
                 showNotice("已删除环境："+name);renderToolbox();return true;
             });
             body.addView(space(6));body.addView(row);
         }
     }
     void showQr(String text){
-        boolean[][] m=com.yuez.yucapture.core.Qr.encode(text==null?"":text.trim());
+        boolean[][] m=com.yuez.yucapture.core.Qr.encode(text==null?"":text);
         if(m==null){showNotice("内容太长，二维码最多 106 字节");return;}
         int n=m.length,scale=12,quiet=4;
         android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap((n+quiet*2)*scale,(n+quiet*2)*scale,android.graphics.Bitmap.Config.ARGB_8888);
@@ -17690,19 +19978,35 @@ public final class MainActivity extends Activity {
                 bmp.setPixel((x+quiet)*scale+dx,(y+quiet)*scale+dy,0xFF000000);
         android.widget.ImageView iv=new android.widget.ImageView(this);
         iv.setImageBitmap(bmp);iv.setAdjustViewBounds(true);
-        new android.app.AlertDialog.Builder(this).setTitle("二维码").setView(iv)
+        dialogBuilder().setTitle("二维码").setView(iv)
             .setPositiveButton("关闭",null).show();
+    }
+    String certHashText(byte[] der) throws Exception {
+        java.security.cert.X509Certificate cert=(java.security.cert.X509Certificate)
+            java.security.cert.CertificateFactory.getInstance("X.509")
+            .generateCertificate(new java.io.ByteArrayInputStream(der));
+        return "主题: "+cert.getSubjectX500Principal().getName()
+            +"\n序列号: "+cert.getSerialNumber().toString(16)
+            +"\n有效期: "+cert.getNotBefore()+" ~ "+cert.getNotAfter()
+            +"\nSHA-256: "+sha256(der);
     }
     String toolRun(String kind,String text,String keyText){
         try{
             java.nio.charset.Charset utf8=java.nio.charset.StandardCharsets.UTF_8;
             switch(kind){
                 case "b64e":return java.util.Base64.getEncoder().encodeToString(text.getBytes(utf8));
-                case "b64d":return new String(java.util.Base64.getDecoder().decode(text.trim()),utf8);
-                case "urle":return java.net.URLEncoder.encode(text,"UTF-8");
-                case "urld":return java.net.URLDecoder.decode(text,"UTF-8");
+                // vc829: wrapped/MIME base64 (newlines every 76 chars,
+                // as copied from mail/HAR) failed with "Illegal base64
+                // character a"; strip whitespace before decoding.
+                case "b64d":return new String(Query.b64DecodeLenient(text),utf8);
+                case "urle":return Query.urlEncodeComponent(text);
+                case "urld":return Query.urlDecodeComponent(text);
                 case "hexe":{StringBuilder sb=new StringBuilder();for(byte b:text.getBytes(utf8))sb.append(String.format("%02x",b));return sb.toString();}
-                case "hexd":{String h=text.replaceAll("\\s+","");byte[] b=new byte[h.length()/2];
+                case "hexd":{String h=text.trim();
+                    if(h.startsWith("0x")||h.startsWith("0X"))h=h.substring(2);
+                    h=h.replaceAll("[\\s:_-]+","");
+                    if(h.length()%2!=0)return "Hex 长度须为偶数，当前 "+h.length()+"（末位不完整，未静默丢弃）";
+                    byte[] b=new byte[h.length()/2];
                     for(int i=0;i<b.length;i++)b[i]=(byte)Integer.parseInt(h.substring(i*2,i*2+2),16);
                     return new String(b,utf8);}
                 case "md5":case "sha256":{
@@ -17710,62 +20014,109 @@ public final class MainActivity extends Activity {
                     StringBuilder sb=new StringBuilder();for(byte b:d)sb.append(String.format("%02x",b));return sb.toString();}
                 case "aese":case "aesd":{
                     byte[] k=keyText.getBytes(utf8);
-                    if(k.length!=16&&k.length!=24&&k.length!=32)return "密钥需 16/24/32 字符，当前 "+k.length;
+                    if(k.length!=16&&k.length!=24&&k.length!=32)return "密钥需 16/24/32 字节（UTF-8），当前 "+k.length+" 字节";
                     javax.crypto.Cipher c=javax.crypto.Cipher.getInstance("AES/ECB/PKCS5Padding");
                     c.init(kind.equals("aese")?javax.crypto.Cipher.ENCRYPT_MODE:javax.crypto.Cipher.DECRYPT_MODE,
                         new javax.crypto.spec.SecretKeySpec(k,"AES"));
                     return kind.equals("aese")
                         ?java.util.Base64.getEncoder().encodeToString(c.doFinal(text.getBytes(utf8)))
-                        :new String(c.doFinal(java.util.Base64.getDecoder().decode(text.trim())),utf8);}
-                case "ts":{
-                    long v=Long.parseLong(text.trim());
-                    if(v<100000000000L)v*=1000;
-                    return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",java.util.Locale.ROOT).format(new java.util.Date(v));}
+                        :new String(c.doFinal(Query.b64DecodeLenient(text)),utf8);}
+                case "ts":return Query.timestampTool(text);
                 case "lines":return com.yuez.yucapture.core.Query.textLines(text,keyText.isEmpty()?"dedup":keyText);
                 case "jsrun":{
                     String err=com.yuez.yucapture.core.Script.validate(text);
                     if(err!=null)return err;
-                    com.yuez.yucapture.core.Script.Result r=com.yuez.yucapture.core.Script.run(
-                        text,true,new java.util.ArrayList<>(),
-                        keyText.getBytes(utf8),
-                        new com.yuez.yucapture.core.Script.Context("GET","https://example.com/",200));
-                    StringBuilder sb=new StringBuilder();
-                    for(String log:r.logs)sb.append(log).append('\n');
-                    if(r.block)sb.append("[block]\n");
-                    if(!r.redirect.isEmpty())sb.append("[redirect] ").append(r.redirect).append('\n');
-                    if(r.status>0)sb.append("[status] ").append(r.status).append('\n');
-                    for(String[] h:r.headers)sb.append(h[0]).append(": ").append(h[1]).append('\n');
-                    String b=new String(r.body,utf8);
-                    if(!b.isEmpty())sb.append("--- body ---\n").append(b);
-                    return sb.length()==0?"（无输出：脚本里用 console.log(...) 打印，密钥框填测试 Body）":sb.toString().trim();
+                    // A script with only onResponse: used to run the
+                    // request stage and report no output. Run the
+                    // stage(s) the script actually declares.
+                    boolean hasReq=text.contains("onRequest:");
+                    boolean hasResp=text.contains("onResponse:");
+                    if(hasReq&&hasResp){
+                        String a=toolRunJs(text,true,keyText,utf8);
+                        String b=toolRunJs(text,false,keyText,utf8);
+                        return "[onRequest]\n"+a+"\n[onResponse]\n"+b;
+                    }
+                    return toolRunJs(text,!hasResp,keyText,utf8);
                 }
                 case "certhash":{
-                    byte[] der=this.state.ca.certDer();
-                    java.security.cert.X509Certificate cert=(java.security.cert.X509Certificate)
-                        java.security.cert.CertificateFactory.getInstance("X.509")
-                        .generateCertificate(new java.io.ByteArrayInputStream(der));
-                    return "主题: "+cert.getSubjectX500Principal().getName()
-                        +"\n序列号: "+cert.getSerialNumber().toString(16)
-                        +"\n有效期: "+cert.getNotBefore()+" ~ "+cert.getNotAfter()
-                        +"\nSHA-256: "+sha256(der);}
+                    // Batch E H7: only empty input means "this app's
+                    // CA" (and says so). Non-empty input that is not
+                    // a certificate is an error, never a silent CA
+                    // fingerprint. Multi-cert PEM hashes each cert;
+                    // bare Base64 DER is parsed as DER.
+                    String input=text==null?"":text.trim();
+                    if(input.isEmpty()){
+                        byte[] der=this.state.ca.certDer();
+                        return "（输入为空，以下为本机 CA）\n"
+                            +certHashText(der);
+                    }
+                    if(input.contains("BEGIN CERTIFICATE")){
+                        java.util.regex.Matcher m=java.util.regex.Pattern
+                            .compile("-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\\s]+?)-----END CERTIFICATE-----")
+                            .matcher(input);
+                        StringBuilder out=new StringBuilder();
+                        int count=0;int lastEnd=0;boolean leftover=false;
+                        while(m.find()){
+                            if(!input.substring(lastEnd,m.start()).trim().isEmpty())
+                                leftover=true;
+                            lastEnd=m.end();count++;
+                            byte[] der=Query.b64DecodeLenient(
+                                m.group(1).replaceAll("\\s+",""));
+                            if(count>1)out.append("\n\n");
+                            out.append(certHashText(der));
+                        }
+                        if(count==0)
+                            return "出错：PEM 证书块不完整（缺少 END CERTIFICATE 或内容不是 Base64），未计算";
+                        if(leftover||!input.substring(lastEnd).trim().isEmpty())
+                            return "出错：PEM 之外还有无法识别的内容，未计算（请只粘贴证书本身）";
+                        return count>1?("共 "+count+" 张证书：\n"+out):out.toString();
+                    }
+                    if(input.contains("BEGIN"))
+                        return "出错：这不是证书 PEM（BEGIN CERTIFICATE），未计算";
+                    String compact=input.replaceAll("\\s+","");
+                    if(compact.matches("[A-Za-z0-9+/]+={0,2}")
+                            && compact.length()%4==0){
+                        try{
+                            byte[] der=Query.b64DecodeLenient(compact);
+                            return "（裸 Base64 DER）\n"+certHashText(der);
+                        }catch(Exception notDer){
+                            return "出错：输入无法按 Base64 DER 证书解析，未计算";
+                        }
+                    }
+                    return "出错：输入不是 PEM 证书，未计算（留空则显示本机 CA）";}
                 case "json":{String r=Query.prettyJson(text);return r==null?"不是有效 JSON":r;}
                 case "xml":{String r=Query.prettyXml(text);return r==null?"不是有效 XML":r;}
                 case "regex":return Query.regexFind(keyText,text);
                 case "diff":{
-                    String[] parts=text.split("\n---\n",2);
+                    String[] parts=text.replace("\r\n","\n").replace('\r','\n')
+                        .split("\n---\n",2);
                     if(parts.length<2)return "两段文本之间用单独一行 --- 分隔";
                     return Query.diffLines(parts[0],parts[1]);}
-                case "uni":{StringBuilder sb=new StringBuilder();
-                    for(char ch:text.toCharArray()){if(ch<128)sb.append(ch);else sb.append(String.format("\\u%04x",(int)ch));}
-                    return sb.toString();}
+                case "uni":return Query.unicodeTool(text);
                 default:return "";
             }
         }catch(Exception e){return "出错："+errText(e);}
     }
+    String toolRunJs(String text,boolean isRequest,String keyText,
+            java.nio.charset.Charset utf8){
+        com.yuez.yucapture.core.Script.Result r=com.yuez.yucapture.core.Script.run(
+            text,isRequest,new java.util.ArrayList<>(),
+            keyText.getBytes(utf8),
+            new com.yuez.yucapture.core.Script.Context("GET","https://example.com/",200));
+        StringBuilder sb=new StringBuilder();
+        for(String log:r.logs)sb.append(log).append('\n');
+        if(r.block)sb.append("[block]\n");
+        if(!r.redirect.isEmpty())sb.append("[redirect] ").append(r.redirect).append('\n');
+        if(r.status>0)sb.append("[status] ").append(r.status).append('\n');
+        for(String[] h:r.headers)sb.append(h[0]).append(": ").append(h[1]).append('\n');
+        String b=new String(r.body,utf8);
+        if(!b.isEmpty())sb.append("--- body ---\n").append(b);
+        return sb.length()==0?"（无输出：脚本里用 console.log(...) 打印，参数框填测试 Body）":sb.toString().trim();
+    }
     void renderAbout() {
-        LinearLayout pageScaffold = pageScaffold("使用说明", "YuCapture 0.1.0");
+        LinearLayout pageScaffold = pageScaffold("使用说明", "YuCapture " + appVersionLabel());
         pageScaffold.addView(this.ui.sectionTitle(this, "作者与官方群"));
-        pageScaffold.addView(this.ui.menuRow(this, "seal", "作者", "Yue", () -> copy("author", "Yue")));
+        pageScaffold.addView(this.ui.menuRow(this, "heart", "作者", "Yue", () -> copy("author", "Yue")));
         pageScaffold.addView(this.ui.menuRow(this, "chat", "官方群", "565310763", () -> {
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW,
@@ -17775,12 +20126,9 @@ public final class MainActivity extends Activity {
                 m574lambda$writeToUri$85$comyuezyucaptureMainActivity("没装 QQ，群号已复制：565310763");
             }
         }));
-        pageScaffold.addView(this.ui.menuRow(this, "copy", "复制群号", "565310763", () -> {
-            copy("group", "565310763");
-            m574lambda$writeToUri$85$comyuezyucaptureMainActivity("群号已复制：565310763");
-        }));
-        TextView tv = this.ui.tv(this, "【怎么抓】\n1. 证书管理 → 安装根证书到本机\n2. 应用程序 → 选要抓的应用（或全部）\n3. 回调试页点右下角按钮，授权 VPN 后开始\n4. 打开浏览器/目标应用，请求实时出现在列表\n5. 点任意一条看请求/响应详情，长按可收藏/重发/生成代码\n\n【能看什么】\n• HTTP 明文：全部可见\n• HTTPS：浏览器与信任用户证书的 App 可看明文（需装证书）\n• 普通第三方 App：默认不信任用户证书，只能看到域名并自动直通，不会断网\n• 证书锁定的 App：解不开（无 Root/注入），如实标注直通\n• QUIC/HTTP3：转发不解密；双向证书配置客户端证书（SSL证书页）后可解密\n\n【调试功能】\n搜索/筛选/排序（23 字段）、按域名分组、自动高亮、暂停记录（流量直通转发）、永不记录名单（不生成记录，与永不解密的绕行名单不同）、SSL 绕行名单、改写规则（重定向/Map Remote/头/Body/状态码/Map Local/弱网模拟/屏蔽/脚本）、断点暂停改放行、重发与编辑重发、API 集合手动发请求、收藏、历史会话、导出/分享 HAR（整表或单条，" + (this.state.store.settings.maskData ? "敏感头与 URL 敏感参数打码" : "数据脱敏已关、未打码") + "）、复制 cURL/Python、二级代理、访问控制、报告服务器（默认关）。\n\n【隐私】\n纯本地，无账号无云同步。CA 私钥只存本机应用私有目录；仅当你在证书页主动导出 .p12 并设置密码时才会导出。抓包数据只存在本机，导出 HAR " + (this.state.store.settings.maskData ? "打码敏感头与 URL 敏感参数（数据脱敏开）" : "不打码（数据脱敏已关）") + "。仅用于自己设备和自己 App 的调试。", 13.5f, this.ui.text, false);
+        TextView tv = this.ui.tv(this, "【怎么抓】\n1. 证书管理 → 安装证书 → 选 Root设备/开发者/Magisk模块，按提示装根证书\n2. 应用程序 → 选要抓的应用（或全部）\n3. 回调试页点右下角按钮，授权 VPN 后开始\n4. 打开浏览器/目标应用，请求实时出现在列表\n5. 点任意一条看请求/响应详情，长按可收藏/重发/生成代码\n\n【能看什么】\n• HTTP 明文：全部可见\n• HTTPS：浏览器与信任用户证书的 App 可看明文（需装证书）\n• 普通第三方 App：默认不信任用户证书，只能看到域名并自动直通，不会断网\n• 证书锁定的 App：解不开（无 Root/注入），如实标注直通\n• QUIC/HTTP3：默认转发不解密；设置里开「拦截 QUIC」后（仅 VPN+增强模式）丢弃 UDP/443，应用回退 TCP 后可解密\n• 双向证书（mTLS）：在 SSL证书页配置客户端证书后可解密\n\n【调试功能】\n搜索/筛选/排序（23 字段）、按域名分组、自动高亮、暂停记录（流量直通转发）、永不记录名单（不生成记录，与永不解密的绕行名单不同）、SSL 绕行名单、改写规则（重定向/Map Remote/头/Body/状态码/Map Local/弱网模拟/屏蔽/脚本）、断点暂停改放行、重发与编辑重发、API 集合手动发请求、收藏、历史会话、导出/分享 HAR（整表或单条，" + (this.state.store.settings.maskData ? "敏感头与 URL 敏感参数打码" : "数据脱敏已关、未打码") + "）、复制 cURL/Python、二级代理、访问控制、报告服务器（默认关）。\n\n【隐私】\n纯本地，无账号无云同步。CA 私钥只存本机应用私有目录；仅当你在证书页主动导出 .p12 并设置密码时才会导出。抓包数据只存在本机，导出 HAR " + (this.state.store.settings.maskData ? "打码敏感头与 URL 敏感参数（数据脱敏开）" : "不打码（数据脱敏已关）") + "。仅用于自己设备和自己 App 的调试。", 13.5f, this.ui.text, false);
         tv.setPadding(this.ui.dp(this, 18.0f), this.ui.dp(this, 12.0f), this.ui.dp(this, 18.0f), this.ui.dp(this, 20.0f));
+        tv.setLineSpacing(0, 1.3f); // vc831 batch1遗留:说明行距
         tv.setTextIsSelectable(true);
         pageScaffold.addView(tv);
     }

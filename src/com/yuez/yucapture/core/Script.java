@@ -55,10 +55,11 @@ public final class Script {
     public static Result run(String script,boolean isRequest,List<String[]> headers,
                              byte[] body,Context ctx){
         Result r=new Result();
-        r.headers=new ArrayList<>(headers);
+        r.headers=headers==null?new ArrayList<>():new ArrayList<>(headers);
         r.body=body==null?new byte[0]:body;
         if(script==null||script.isEmpty())return r;
         if(script.length()>20000)script=script.substring(0,20000);
+        script=stripComments(script);
         String section=extractSection(script,isRequest?"onRequest":"onResponse");
         String code=section!=null?section:script;
         Exec ex=new Exec(r,isRequest,ctx==null?new Context():ctx);
@@ -70,19 +71,83 @@ public final class Script {
     public static String validate(String script){
         if(script==null||script.trim().isEmpty())return "脚本不能为空";
         if(script.length()>20000)return "脚本过长（上限 20000 字符）";
-        String stripped=stripStrings(script);
+        String noComments=stripComments(script);
+        if(!quotesBalanced(noComments))return "脚本引号不匹配";
+        if(hasUnterminatedBlockComment(script))return "脚本块注释未闭合（缺少 */）";
+        String stripped=stripStrings(noComments);
         int depth=0;
         for(char c:stripped.toCharArray()){
             if(c=='{')depth++;
             else if(c=='}'){depth--;if(depth<0)return "脚本花括号不匹配";}
         }
         if(depth!=0)return "脚本花括号不匹配";
+        // Unbalanced parens passed validation and then silently
+        // never ran (log("x" saved fine, did nothing).
+        int pdepth=0;
+        for(char c:stripped.toCharArray()){
+            if(c=='(')pdepth++;
+            else if(c==')'){pdepth--;if(pdepth<0)return "脚本括号不匹配";}
+        }
+        if(pdepth!=0)return "脚本括号不匹配";
+        String argErr=validateArgCounts(stripped,noComments);
+        if(argErr!=null)return argErr;
+        Matcher sm=Pattern.compile(
+                "setStatus\\s*\\(\\s*\"?(-?[0-9]+)\"?\\s*\\)")
+                .matcher(noComments);
+        while(sm.find()){
+            int code=Integer.parseInt(sm.group(1));
+            if(code<100||code>599)return "setStatus 状态码需在 100-599";
+        }
+        Matcher sq=Pattern.compile(
+                "setStatus\\s*\\(\\s*\"([^\"]*)\"\\s*\\)")
+                .matcher(noComments);
+        while(sq.find())
+            if(!sq.group(1).trim().matches("-?[0-9]+"))
+                return "setStatus 参数必须是数字";
         Matcher m=Pattern.compile("([A-Za-z_][A-Za-z0-9_]*)\\s*\\(").matcher(stripped);
         while(m.find())
             if(!KNOWN.contains(m.group(1)))
                 return "未知脚本调用: "+m.group(1)+"（可用: setRequestHeader/setResponseHeader/"
                     +"replaceRequestBody/replaceResponseBody/setStatus/block/redirect/log/console.log/console.qr/"
                     +"let/if/getHeader/jsonPath）";
+        return null;
+    }
+    /** Known calls with too few arguments saved fine and then
+     *  silently no-opped at run time (setRequestHeader("X-A")). */
+    private static String validateArgCounts(String stripped,String raw){
+        java.util.Map<String,Integer> minArgs=new java.util.HashMap<>();
+        minArgs.put("setRequestHeader",2);
+        minArgs.put("setResponseHeader",2);
+        minArgs.put("replaceRequestBody",2);
+        minArgs.put("replaceResponseBody",2);
+        minArgs.put("deleteRequestHeader",1);
+        minArgs.put("deleteResponseHeader",1);
+        minArgs.put("setStatus",1);
+        minArgs.put("redirect",1);
+        minArgs.put("getHeader",1);
+        minArgs.put("header",1);
+        minArgs.put("jsonPath",1);
+        Matcher m=Pattern.compile("([A-Za-z_][A-Za-z0-9_]*)\\s*\\(")
+                .matcher(stripped);
+        while(m.find()){
+            Integer min=minArgs.get(m.group(1));
+            if(min==null)continue;
+            // Scan the raw text (string contents count as an
+            // argument; stripStrings blanks them to spaces).
+            int open=m.end()-1,depth=0,args=0;boolean any=false;char q=0;
+            for(int i=open;i<raw.length();i++){
+                char c=raw.charAt(i);
+                if(q!=0){if(c=='\\')i++;else if(c==q)q=0;continue;}
+                if(c=='"'||c=='\''){q=c;any=true;continue;}
+                if(c=='('){depth++;if(depth>1)any=true;}
+                else if(c==')'){depth--;if(depth==0)break;}
+                else if(depth==1&&c==','){args++;any=true;}
+                else if(depth>=1&&!Character.isWhitespace(c))any=true;
+            }
+            if(any)args++;
+            if(args<min)
+                return m.group(1)+" 参数太少（至少 "+min+" 个）";
+        }
         return null;
     }
     private static String stripStrings(String s){
@@ -98,6 +163,59 @@ public final class Script {
             else sb.append(c);
         }
         return sb.toString();
+    }
+
+    /** Remove line and block comments outside strings, preserving
+     *  string contents and newlines. Commented-out calls used to run:
+     *  the executor skipped the slashes as junk and applied the call. */
+    static String stripComments(String s){
+        StringBuilder sb=new StringBuilder(s.length());
+        char q=0;
+        for(int i=0;i<s.length();i++){
+            char c=s.charAt(i);
+            if(q!=0){
+                sb.append(c);
+                if(c=='\\'&&i+1<s.length())sb.append(s.charAt(++i));
+                else if(c==q)q=0;
+            }else if(c=='"'||c=='\''){q=c;sb.append(c);}
+            else if(c=='/'&&i+1<s.length()&&s.charAt(i+1)=='/'){
+                while(i<s.length()&&s.charAt(i)!='\n'){sb.append(' ');i++;}
+                if(i<s.length())sb.append('\n');
+            }else if(c=='/'&&i+1<s.length()&&s.charAt(i+1)=='*'){
+                sb.append("  ");i+=2;
+                while(i<s.length()&&!(s.charAt(i)=='*'&&i+1<s.length()
+                        &&s.charAt(i+1)=='/')){
+                    sb.append(s.charAt(i)=='\n'?'\n':' ');i++;
+                }
+                if(i<s.length()){sb.append("  ");i++;}
+            }else sb.append(c);
+        }
+        return sb.toString();
+    }
+    private static boolean hasUnterminatedBlockComment(String s){
+        char q=0;
+        for(int i=0;i<s.length();i++){
+            char c=s.charAt(i);
+            if(q!=0){if(c=='\\')i++;else if(c==q)q=0;}
+            else if(c=='"'||c=='\'')q=c;
+            else if(c=='/'&&i+1<s.length()&&s.charAt(i+1)=='/'){
+                while(i<s.length()&&s.charAt(i)!='\n')i++;
+            }else if(c=='/'&&i+1<s.length()&&s.charAt(i+1)=='*'){
+                int e=s.indexOf("*/",i+2);
+                if(e<0)return true;
+                i=e+1;
+            }
+        }
+        return false;
+    }
+    private static boolean quotesBalanced(String s){
+        char q=0;
+        for(int i=0;i<s.length();i++){
+            char c=s.charAt(i);
+            if(q!=0){if(c=='\\')i++;else if(c==q)q=0;}
+            else if(c=='"'||c=='\'')q=c;
+        }
+        return q==0;
     }
 
     private static final class Exec {
@@ -118,9 +236,12 @@ public final class Script {
                 while(i<n&&(Character.isWhitespace(code.charAt(i))||code.charAt(i)==';'))i++;
                 if(i>=n)break;
                 String rest=code.substring(i);
-                Matcher letM=Pattern.compile("^let\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=").matcher(rest);
+                Matcher letM=Pattern.compile("^(?:let\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*=(?!=)").matcher(rest);
                 Matcher ifM=Pattern.compile("^if\\s*\\(").matcher(rest);
-                if(letM.find()){
+                if(letM.find()&&!(rest.startsWith("if")
+                        &&(rest.length()==2
+                            ||!Character.isJavaIdentifierPart(
+                                rest.charAt(2))))){
                     int semi=statementEnd(code,i);
                     String expr=code.substring(i+letM.end(),semi).trim();
                     vars.put(letM.group(1),evalExpr(expr));
@@ -131,22 +252,35 @@ public final class Script {
                     if(condEnd<0){r.logs.add("if 条件括号不匹配");return;}
                     String cond=code.substring(i+ifM.end(),condEnd).trim();
                     int brace=skipWs(code,condEnd+1);
-                    if(brace>=n||code.charAt(brace)!='{'){r.logs.add("if 后缺少 {");return;}
-                    int braceEnd=matchBrace(code,brace);
-                    if(braceEnd<0){r.logs.add("if 花括号不匹配");return;}
-                    String thenBlock=code.substring(brace+1,braceEnd);
+                    String thenBlock; int after;
+                    if(brace<n&&code.charAt(brace)=='{'){
+                        int braceEnd=matchBrace(code,brace);
+                        if(braceEnd<0){r.logs.add("if 花括号不匹配");return;}
+                        thenBlock=code.substring(brace+1,braceEnd);
+                        after=skipWs(code,braceEnd+1);
+                    }else{
+                        // Brace-less single statement, JS-style:
+                        // if (c) log("x"); else log("y")
+                        int e2=statementSpanEnd(code,brace);
+                        if(e2<=brace){r.logs.add("if 后缺少语句");return;}
+                        thenBlock=code.substring(brace,e2);
+                        after=skipWs(code,e2);
+                        if(after<n&&code.charAt(after)==';')after=skipWs(code,after+1);
+                    }
                     String elseBlock=null;
-                    int after=skipWs(code,braceEnd+1);
                     if(code.startsWith("else",after)
                             &&(after+4>=n||!Character.isJavaIdentifierPart(code.charAt(after+4)))){
                         int b2=skipWs(code,after+4);
                         if(b2<n&&code.charAt(b2)=='{'){
                             int e2=matchBrace(code,b2);
                             if(e2>=0){elseBlock=code.substring(b2+1,e2);after=e2+1;}
-                        }else if(code.startsWith("if",b2)){
+                        }else if((code.startsWith("if",b2)&&(b2+2>=n||b2+2>=code.length()||!Character.isJavaIdentifierPart(code.charAt(b2+2))))){
                             // else if (...){...} [else ...]: capture the
                             // whole nested if as the else block.
                             int e2=ifStatementEnd(code,b2);
+                            if(e2>b2){elseBlock=code.substring(b2,e2);after=e2;}
+                        }else{
+                            int e2=statementSpanEnd(code,b2);
                             if(e2>b2){elseBlock=code.substring(b2,e2);after=e2;}
                         }
                     }
@@ -155,13 +289,24 @@ public final class Script {
                     else if(elseBlock!=null)exec(elseBlock,depth+1);
                     i=after;
                 }else{
-                    Matcher callM=CALL.matcher(rest);
+                    Matcher callM=Pattern.compile(
+                        "^(setRequestHeader|deleteRequestHeader|replaceRequestBody|setResponseHeader|deleteResponseHeader|replaceResponseBody|setStatus|block|redirect|log|console\\.log|console\\.qr|qr)\\s*\\(").matcher(rest);
                     Matcher anyM=Pattern.compile("^([A-Za-z_][A-Za-z0-9_]*)\\s*\\(").matcher(rest);
-                    if(callM.lookingAt()){
+                    int callEnd=callM.lookingAt()?matchParen(rest,callM.end()-1):-1;
+                    boolean anyFound=!callM.lookingAt()&&anyM.find();
+                    if(callM.lookingAt()&&callEnd>=0){
                         count++;
-                        apply(callM.group(1),parseArgs(callM.group(2)));
-                        i+=callM.end();
-                    }else if(anyM.find()){
+                        apply(callM.group(1),parseArgs(rest.substring(callM.end(),callEnd)));
+                        i+=callEnd+1;
+                    }else if(anyFound&&KNOWN.contains(anyM.group(1))){
+                        // Expression function as a statement
+                        // (getHeader("X");): evaluate and discard
+                        // instead of logging unknown-call.
+                        int end=matchParen(code,i+anyM.end()-1);
+                        count++;
+                        if(end>=0)evalExpr(code.substring(i,end+1));
+                        i=end>=0?end+1:i+anyM.end();
+                    }else if(anyFound){
                         int end=matchParen(code,i+anyM.end()-1);
                         r.logs.add("未知脚本调用: "+anyM.group(1));
                         count++;
@@ -176,6 +321,26 @@ public final class Script {
                 }
             }
         }
+        /** End (exclusive) of one statement at start: a call, let/assign
+         *  or nested if, without consuming a following else. */
+        int statementSpanEnd(String code,int start){
+            int s=skipWs(code,start);
+            if(code.startsWith("if",s)
+                    &&(s+2>=code.length()||!Character.isJavaIdentifierPart(code.charAt(s+2)))){
+                int e=ifStatementEnd(code,s);
+                return e>0?e:s;
+            }
+            char q=0;int depth=0;
+            for(int i=s;i<code.length();i++){
+                char c=code.charAt(i);
+                if(q!=0){if(c=='\\')i++;else if(c==q)q=0;continue;}
+                if(c=='"'||c=='\'')q=c;
+                else if(c=='('||c=='{')depth++;
+                else if(c==')'||c=='}'){depth--;if(depth==0&&c==')')return i+1;if(depth<0)return i;}
+                else if((c==';'||c=='\n')&&depth==0)return i;
+            }
+            return code.length();
+        }
         /** End index (exclusive) of an if/else-if/else statement at start, or -1. */
         int ifStatementEnd(String code,int start){
             Matcher m=Pattern.compile("^if\\s*\\(").matcher(code.substring(start));
@@ -183,10 +348,17 @@ public final class Script {
             int condEnd=matchParen(code,start+m.end()-1);
             if(condEnd<0)return -1;
             int brace=skipWs(code,condEnd+1);
-            if(brace>=code.length()||code.charAt(brace)!='{')return -1;
-            int braceEnd=matchBrace(code,brace);
-            if(braceEnd<0)return -1;
+            int braceEnd;
+            if(brace<code.length()&&code.charAt(brace)=='{'){
+                braceEnd=matchBrace(code,brace);
+                if(braceEnd<0)return -1;
+            }else{
+                int e2=statementSpanEnd(code,brace);
+                if(e2<=brace)return -1;
+                braceEnd=e2-1;
+            }
             int after=skipWs(code,braceEnd+1);
+            if(after<code.length()&&code.charAt(after)==';')after=skipWs(code,after+1);
             if(code.startsWith("else",after)
                     &&(after+4>=code.length()
                         ||!Character.isJavaIdentifierPart(code.charAt(after+4)))){
@@ -194,8 +366,11 @@ public final class Script {
                 if(b2<code.length()&&code.charAt(b2)=='{'){
                     int e2=matchBrace(code,b2);
                     if(e2>=0)return e2+1;
-                }else if(code.startsWith("if",b2)){
+                }else if((code.startsWith("if",b2)&&(b2+2>=code.length()||!Character.isJavaIdentifierPart(code.charAt(b2+2))))){
                     int e2=ifStatementEnd(code,b2);
+                    if(e2>b2)return e2;
+                }else{
+                    int e2=statementSpanEnd(code,b2);
                     if(e2>b2)return e2;
                 }
             }
@@ -232,11 +407,22 @@ public final class Script {
                         }
                         break;
                     case "block": if(isRequest)r.block=true; break;
-                    case "redirect": if(isRequest&&args.size()>=1)r.redirect=args.get(0); break;
+                    case "redirect": if(isRequest&&args.size()>=1){
+                        // Same bar as Rules.validate: a script redirect
+                        // goes straight into the Location header, CRLF
+                        // here was response splitting.
+                        String u=args.get(0).trim();
+                        String ul=u.toLowerCase(Locale.ROOT);
+                        boolean ok=(ul.startsWith("http://")||ul.startsWith("https://"))
+                            &&u.chars().noneMatch(ch->ch<=32||ch==127);
+                        if(ok)r.redirect=u;
+                        else r.logs.add("redirect 目标不合法（须 http(s):// 且无空格/控制字符）: "+u);
+                    } break;
                     case "console.log":
+                    case "qr":
                     case "console.qr":
                     case "log": {
-                        if(fn.equals("console.qr")&&!args.isEmpty()) args.set(0,"[QR] "+args.get(0));
+                        if((fn.equals("console.qr")||fn.equals("qr"))&&!args.isEmpty()) args.set(0,"[QR] "+args.get(0));
                         String lv=args.isEmpty()?"":args.get(0);
                         long tot=0;for(String x:r.logs)tot+=x.length();
                         if(tot<16384)r.logs.add(lv.length()>4096?lv.substring(0,4096):lv);
@@ -248,7 +434,7 @@ public final class Script {
         boolean headerBudgetOk(List<String> args){
             if(r.headers.size()>=128){r.logs.add("脚本头个数超限");return false;}
             long tot=args.get(0).length()+args.get(1).length();
-            for(String[] h:r.headers)tot+=h[0].length()+h[1].length();
+            for(String[] h:r.headers)if(h!=null&&h.length>1&&h[0]!=null&&h[1]!=null)tot+=h[0].length()+h[1].length();
             if(tot>131072){r.logs.add("脚本头总长超限");return false;}
             return true;
         }
@@ -267,8 +453,22 @@ public final class Script {
             return out.length()>65536?out.substring(0,65536):out;
         }
         boolean evalCond(String cond){
-            // expr == "x" | != | contains | startsWith ; bare expr = non-empty
-            String[] ops={"==","!=","contains","startsWith"};
+            cond=cond.trim();
+            // Parenthesised condition ((status() == 200)) fell
+            // through to bare-expr truthiness on "(status()" and
+            // was always false; !cond was always true.
+            if(cond.startsWith("!")&&!cond.startsWith("!="))
+                return !evalCond(cond.substring(1));
+            if(cond.startsWith("(")&&matchParen(cond,0)==cond.length()-1)
+                return evalCond(cond.substring(1,cond.length()-1));
+            // || lowest, then &&, both outside quotes/parens.
+            List<String> ors=splitCond(cond,"||");
+            if(ors.size()>1){for(String o:ors)if(evalCond(o))return true;return false;}
+            List<String> ands=splitCond(cond,"&&");
+            if(ands.size()>1){for(String o:ands)if(!evalCond(o))return false;return true;}
+            // >= / endsWith used to fall through to bare-expr truthiness
+            // (always true), so status()>=400 fired on 200 too.
+            String[] ops={"==","!=",">=","<=",">","<","contains","startsWith","endsWith"};
             for(String op:ops){
                 int idx=indexOfOp(cond,op);
                 if(idx>0){
@@ -279,11 +479,38 @@ public final class Script {
                         case "!=":return !left.equals(right);
                         case "contains":return left.contains(right);
                         case "startsWith":return left.startsWith(right);
+                        case "endsWith":return left.endsWith(right);
+                        default:{
+                            int cmp;
+                            try{cmp=Double.compare(Double.parseDouble(left.trim()),
+                                    Double.parseDouble(right.trim()));}
+                            catch(Exception e){cmp=left.compareTo(right);}
+                            if(op.equals(">="))return cmp>=0;
+                            if(op.equals("<="))return cmp<=0;
+                            if(op.equals(">"))return cmp>0;
+                            return cmp<0;
+                        }
                     }
                 }
             }
             String v=evalExpr(cond);
             return !v.isEmpty()&&!v.equals("false")&&!v.equals("0");
+        }
+        List<String> splitCond(String cond,String sep){
+            List<String> out=new ArrayList<>();
+            char q=0;int depth=0,last=0;
+            for(int i=0;i+sep.length()<=cond.length();i++){
+                char c=cond.charAt(i);
+                if(q!=0){if(c=='\\')i++;else if(c==q)q=0;continue;}
+                if(c=='"'||c=='\''){q=c;continue;}
+                if(c=='(')depth++;
+                else if(c==')')depth--;
+                else if(depth==0&&cond.startsWith(sep,i)){
+                    out.add(cond.substring(last,i));last=i+sep.length();i=last-1;
+                }
+            }
+            out.add(cond.substring(last));
+            return out;
         }
         int indexOfOp(String cond,String op){
             // find operator outside quotes
@@ -293,7 +520,7 @@ public final class Script {
                 if(q!=0){if(c=='\\')i++;else if(c==q)q=0;continue;}
                 if(c=='"'||c=='\''){q=c;continue;}
                 if(cond.startsWith(op,i)){
-                    if(op.equals("contains")||op.equals("startsWith")){
+                    if(op.equals("contains")||op.equals("startsWith")||op.equals("endsWith")){
                         boolean leftOk=i==0||!Character.isJavaIdentifierPart(cond.charAt(i-1));
                         int after=i+op.length();
                         boolean rightOk=after>=cond.length()
@@ -348,7 +575,9 @@ public final class Script {
                     case "getHeader": case "header": {
                         if(args.isEmpty())return "";
                         for(String[] h:r.headers)
-                            if(h[0].equalsIgnoreCase(args.get(0)))return h.length>1?h[1]:"";
+                            if(h!=null&&h.length>0&&h[0]!=null
+                                    &&h[0].equalsIgnoreCase(args.get(0)))
+                                return h.length>1&&h[1]!=null?h[1]:"";
                         return "";
                     }
                     case "jsonPath":
@@ -373,9 +602,16 @@ public final class Script {
             Object cur=Json.parse(json);
             String p=path.trim();
             if(p.startsWith("$"))p=p.substring(1);
-            Matcher m=Pattern.compile("\\.([A-Za-z0-9_]+)|\\[(\\d+)]").matcher(p);
+            // Whole path must be .key / [index] segments: "$.a-b" used
+            // to silently return $.a, ignoring the trailing garbage.
+            if(!p.matches("(\\.[A-Za-z0-9_\\-\\u0080-\\uFFFF]+|\\[\\d+]|\\['[^']*']|\\[\"[^\"]*\"])+")&&!p.isEmpty())
+                return "";
+            Matcher m=Pattern.compile(
+                "\\.([A-Za-z0-9_\\-\\u0080-\\uFFFF]+)|\\[(\\d+)]|\\['([^']*)']|\\[\"([^\"]*)\"]").matcher(p);
             while(m.find()){
                 if(m.group(1)!=null)cur=Json.obj(cur).get(m.group(1));
+                else if(m.group(3)!=null)cur=Json.obj(cur).get(m.group(3));
+                else if(m.group(4)!=null)cur=Json.obj(cur).get(m.group(4));
                 else{
                     List<Object> arr=Json.arr(cur);
                     int idx=Integer.parseInt(m.group(2));
@@ -449,7 +685,15 @@ public final class Script {
             char c=s.charAt(i);
             if(c=='\\'&&i+1<s.length()){
                 char e=s.charAt(++i);
-                sb.append(e=='n'?'\n':e=='t'?'\t':e=='r'?'\r':e);
+                if(e=='u'&&i+4<s.length()
+                        &&s.substring(i+1,i+5).matches("[0-9A-Fa-f]{4}")){
+                    sb.append((char)Integer.parseInt(s.substring(i+1,i+5),16));
+                    i+=4;
+                }else if(e=='x'&&i+2<s.length()
+                        &&s.substring(i+1,i+3).matches("[0-9A-Fa-f]{2}")){
+                    sb.append((char)Integer.parseInt(s.substring(i+1,i+3),16));
+                    i+=2;
+                }else sb.append(e=='n'?'\n':e=='t'?'\t':e=='r'?'\r':e);
             }else sb.append(c);
         }
         return sb.toString();
@@ -469,37 +713,30 @@ public final class Script {
         return script.substring(start,end);
     }
     static List<String> parseArgs(String s){
-        // Quoted args returned literal (escapes decoded); unquoted args
-        // prefixed \u0001 so callers evalExpr them (vars / nested calls).
+        // Split on top-level commas only. A part that is one whole
+        // quoted string is a literal; anything else ("a"+"b",
+        // getHeader("X"), var) is an expression, prefixed \u0001 so
+        // callers evalExpr it. The old scanner returned "a" and
+        // +"b" as two args, silently dropping the concatenation.
         List<String> out=new ArrayList<>();
-        int i=0;
-        while(i<s.length()){
-            while(i<s.length()&&(Character.isWhitespace(s.charAt(i))||s.charAt(i)==','))i++;
-            if(i>=s.length())break;
-            char c=s.charAt(i);
-            if(c=='"'||c=='\''){
-                StringBuilder sb=new StringBuilder();i++;
-                while(i<s.length()&&s.charAt(i)!=c){
-                    if(s.charAt(i)=='\\'&&i+1<s.length()){
-                        char e=s.charAt(i+1);i+=2;
-                        sb.append(e=='n'?'\n':e=='t'?'\t':e=='r'?'\r':e);
-                    }else sb.append(s.charAt(i++));
-                }
-                i++;out.add(sb.toString());
-            }else{
-                int start=i,depth=0;char q=0;
-                while(i<s.length()){
-                    char ch=s.charAt(i);
-                    if(q!=0){if(ch=='\\')i++;else if(ch==q)q=0;}
-                    else if(ch=='"'||ch=='\'')q=ch;
-                    else if(ch=='(')depth++;
-                    else if(ch==')')depth--;
-                    else if(ch==','&&depth==0)break;
-                    i++;
-                }
-                out.add("\u0001"+s.substring(start,i).trim());
-            }
+        if(s.trim().isEmpty())return out;
+        for(String part:splitTop(s,',')){
+            String a=part.trim();
+            if(a.length()>=2&&(a.charAt(0)=='"'||a.charAt(0)=='\'')
+                    &&quotedSpanEnd(a)==a.length())
+                out.add(unescape(a.substring(1,a.length()-1)));
+            else out.add("\u0001"+a);
         }
         return out;
+    }
+    /** Index just past the closing quote of a string starting at 0, or -1. */
+    private static int quotedSpanEnd(String a){
+        char q=a.charAt(0);
+        for(int i=1;i<a.length();i++){
+            char c=a.charAt(i);
+            if(c=='\\')i++;
+            else if(c==q)return i+1;
+        }
+        return -1;
     }
 }

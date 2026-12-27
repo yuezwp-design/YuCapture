@@ -13,6 +13,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+    <!-- MCP watchdog revival must be exact without a manual grant:
+         inexact alarms were batched +8..19min on device, so after an
+         update/kill MCP stayed down. USE_EXACT_ALARM is auto-granted. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <queries>
         <intent><action android:name="android.intent.action.MAIN"/></intent>
     </queries>
@@ -44,10 +52,25 @@
         </service>
         <service android:name="com.yuez.yucapture.McpService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local MCP server keep-alive for AI tool calls"/>
         </service>
+        <!-- vc857 second revival chain: persisted 15min periodic job,
+             independent of the exact-alarm watchdog. -->
+        <service android:name="com.yuez.yucapture.McpJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE"/>
+        <receiver android:name="com.yuez.yucapture.McpBootReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
         <provider android:name="com.yuez.yucapture.ShareProvider"
             android:authorities="__PKG__.fileprovider"
             android:exported="false"

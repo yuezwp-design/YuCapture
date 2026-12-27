@@ -10,6 +10,10 @@ Android HTTP/HTTPS 抓包工具，纯本地运行，Java 原生实现。参考�
 |---|---|---|---|---|
 | ![调试](screenshots/01-home.png) | ![抽屉](screenshots/02-drawer.png) | ![未命名](screenshots/03-unnamed.png) | ![安装证书](screenshots/04-install-cert.png) | ![证书管理](screenshots/05-cert.png) |
 
+| 菜单 | MCP 服务 | Root 证书 | 重写规则 |
+|---|---|---|---|
+| ![菜单](screenshots/07-menu.png) | ![MCP](screenshots/08-mcp.png) | ![Root证书](screenshots/09-cert-root.png) | ![重写](screenshots/10-rewrite.png) |
+
 ## 功能
 
 - VpnService TUN 抓包：HTTP 明文、HTTPS SNI 解密、直通名单、QUIC 拦截回退 TCP
@@ -18,7 +22,9 @@ Android HTTP/HTTPS 抓包工具，纯本地运行，Java 原生实现。参考�
 - 请求/响应详情：总览、原始、参数、请求头、Cookies、响应体格式化（JSON/XML/CSS/JS/HTML/Raw/Hex）、生成代码多语言
 - 改写规则：匹配、请求/响应分侧编辑、头/体替换、重定向、Map Remote/Local、屏蔽、弱网、脚本 DSL、断点
 - API 集合：手动发送、环境、Postman/HAR 导入导出、cURL 导入
-- MCP 本地服务：Streamable HTTP + legacy SSE，供 AI 助手调用看记录、改规则、控制抓包（令牌校验）
+- MCP 本地服务：Streamable HTTP + legacy SSE，默认免令牌直连（令牌可选），后台保活+看门狗复活，供 AI 助手调用看记录、改规则、控制抓包
+- 屏蔽管理：按域名与 CSS/JS/图片/字体/音视频类型屏蔽
+- SSE 流式整理与 Chat 气泡视图
 - 证书管理：本机 CA、用户证书安装、Root/Magisk 系统证书（共存模块）
 - 收藏、历史、搜索筛选、域名分组、画中画悬浮窗、深浅双主题
 
