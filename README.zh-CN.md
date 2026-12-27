@@ -8,17 +8,20 @@ Android HTTP/HTTPS 抓包工具，纯本地运行，Java 原生实现。参考�
 
 ## 截图
 
-| 调试 | 抽屉 | 未命名 | 安装证书 |
-|---|---|---|---|
-| <img src="screenshots/01-home.png" alt="调试" width="200"> | <img src="screenshots/02-drawer.png" alt="抽屉" width="200"> | <img src="screenshots/03-unnamed.png" alt="未命名" width="200"> | <img src="screenshots/04-install-cert.png" alt="安装证书" width="200"> |
+<p align="center"><b>调试 &nbsp;·&nbsp; 抽屉</b></p>
+<p align="center"><img src="screenshots/01-home.png" alt="调试" width="45%"> <img src="screenshots/02-drawer.png" alt="抽屉" width="45%"></p>
 
-| 证书管理 | 关于 | 菜单 | MCP 服务 |
-|---|---|---|---|
-| <img src="screenshots/05-cert.png" alt="证书管理" width="200"> | <img src="screenshots/06-about.png" alt="关于" width="200"> | <img src="screenshots/07-menu.jpg" alt="菜单" width="200"> | <img src="screenshots/08-mcp.jpg" alt="MCP 服务" width="200"> |
+<p align="center"><b>未命名 &nbsp;·&nbsp; 安装证书</b></p>
+<p align="center"><img src="screenshots/03-unnamed.png" alt="未命名" width="45%"> <img src="screenshots/04-install-cert.png" alt="安装证书" width="45%"></p>
 
-| Root 证书 | 重写规则 |
-|---|---|
-| <img src="screenshots/09-cert-root.jpg" alt="Root 证书" width="200"> | <img src="screenshots/10-rewrite.jpg" alt="重写规则" width="200"> |
+<p align="center"><b>证书管理 &nbsp;·&nbsp; 菜单</b></p>
+<p align="center"><img src="screenshots/05-cert.png" alt="证书管理" width="45%"> <img src="screenshots/07-menu.jpg" alt="菜单" width="45%"></p>
+
+<p align="center"><b>MCP 服务 &nbsp;·&nbsp; Root 证书</b></p>
+<p align="center"><img src="screenshots/08-mcp.jpg" alt="MCP 服务" width="45%"> <img src="screenshots/09-cert-root.jpg" alt="Root 证书" width="45%"></p>
+
+<p align="center"><b>重写规则</b></p>
+<p align="center"><img src="screenshots/10-rewrite.jpg" alt="重写规则" width="45%"></p>
 
 ## 功能
 

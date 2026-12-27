@@ -8,17 +8,20 @@ Author: Yue · Official QQ group: 565310763
 
 ## Screenshots
 
-| Debug | Drawer | Unnamed | Install Certificate |
-|---|---|---|---|
-| <img src="screenshots/01-home.png" alt="Debug" width="200"> | <img src="screenshots/02-drawer.png" alt="Drawer" width="200"> | <img src="screenshots/03-unnamed.png" alt="Unnamed" width="200"> | <img src="screenshots/04-install-cert.png" alt="Install Certificate" width="200"> |
+<p align="center"><b>Debug &nbsp;·&nbsp; Drawer</b></p>
+<p align="center"><img src="screenshots/01-home.png" alt="Debug" width="45%"> <img src="screenshots/02-drawer.png" alt="Drawer" width="45%"></p>
 
-| Certificates | About | Menu | MCP Server |
-|---|---|---|---|
-| <img src="screenshots/05-cert.png" alt="Certificates" width="200"> | <img src="screenshots/06-about.png" alt="About" width="200"> | <img src="screenshots/07-menu.jpg" alt="Menu" width="200"> | <img src="screenshots/08-mcp.jpg" alt="MCP Server" width="200"> |
+<p align="center"><b>Unnamed &nbsp;·&nbsp; Install Certificate</b></p>
+<p align="center"><img src="screenshots/03-unnamed.png" alt="Unnamed" width="45%"> <img src="screenshots/04-install-cert.png" alt="Install Certificate" width="45%"></p>
 
-| Root Certificate | Rewrite Rules |
-|---|---|
-| <img src="screenshots/09-cert-root.jpg" alt="Root Certificate" width="200"> | <img src="screenshots/10-rewrite.jpg" alt="Rewrite Rules" width="200"> |
+<p align="center"><b>Certificates &nbsp;·&nbsp; Menu</b></p>
+<p align="center"><img src="screenshots/05-cert.png" alt="Certificates" width="45%"> <img src="screenshots/07-menu.jpg" alt="Menu" width="45%"></p>
+
+<p align="center"><b>MCP Server &nbsp;·&nbsp; Root Certificate</b></p>
+<p align="center"><img src="screenshots/08-mcp.jpg" alt="MCP Server" width="45%"> <img src="screenshots/09-cert-root.jpg" alt="Root Certificate" width="45%"></p>
+
+<p align="center"><b>Rewrite Rules</b></p>
+<p align="center"><img src="screenshots/10-rewrite.jpg" alt="Rewrite Rules" width="45%"></p>
 
 ## Features
 
