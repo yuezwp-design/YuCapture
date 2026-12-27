@@ -12,7 +12,7 @@ Android HTTP/HTTPS 抓包工具，纯本地运行，Java 原生实现。参考�
 
 | 菜单 | MCP 服务 | Root 证书 | 重写规则 |
 |---|---|---|---|
-| ![菜单](screenshots/07-menu.png) | ![MCP](screenshots/08-mcp.png) | ![Root证书](screenshots/09-cert-root.png) | ![重写](screenshots/10-rewrite.png) |
+| ![菜单](screenshots/07-menu.jpg) | ![MCP](screenshots/08-mcp.jpg) | ![Root证书](screenshots/09-cert-root.jpg) | ![重写](screenshots/10-rewrite.jpg) |
 
 ## 功能
 
