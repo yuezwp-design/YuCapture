@@ -2,26 +2,20 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An Android HTTP/HTTPS packet capture tool. Fully on-device, native Java implementation. Layout and interaction inspired by mainstream capture tools, independently implemented.
+An Android HTTP/HTTPS packet capture tool (v0.1.1). Fully on-device, native Java implementation. Layout and interaction inspired by mainstream capture tools, independently implemented.
 
 Author: Yue · Official QQ group: 565310763
 
 ## Screenshots
 
-<p align="center"><b>Debug &nbsp;·&nbsp; Drawer</b></p>
-<p align="center"><img src="screenshots/01-home.png" alt="Debug" width="45%"> <img src="screenshots/02-drawer.png" alt="Drawer" width="45%"></p>
+<p align="center"><b>Debug &nbsp;·&nbsp; MCP Server</b></p>
+<p align="center"><img src="screenshots/11-debug.jpg" alt="Debug" width="45%"> <img src="screenshots/12-mcp.jpg" alt="MCP Server" width="45%"></p>
 
-<p align="center"><b>Unnamed &nbsp;·&nbsp; Install Certificate</b></p>
-<p align="center"><img src="screenshots/03-unnamed.png" alt="Unnamed" width="45%"> <img src="screenshots/04-install-cert.png" alt="Install Certificate" width="45%"></p>
+<p align="center"><b>Certificate (Magisk) &nbsp;·&nbsp; Apps</b></p>
+<p align="center"><img src="screenshots/13-cert-magisk.jpg" alt="Certificate Magisk" width="45%"> <img src="screenshots/14-apps.jpg" alt="Apps" width="45%"></p>
 
-<p align="center"><b>Certificates &nbsp;·&nbsp; Menu</b></p>
-<p align="center"><img src="screenshots/05-cert.png" alt="Certificates" width="45%"> <img src="screenshots/07-menu.jpg" alt="Menu" width="45%"></p>
-
-<p align="center"><b>MCP Server &nbsp;·&nbsp; Root Certificate</b></p>
-<p align="center"><img src="screenshots/08-mcp.jpg" alt="MCP Server" width="45%"> <img src="screenshots/09-cert-root.jpg" alt="Root Certificate" width="45%"></p>
-
-<p align="center"><b>Rewrite Rules</b></p>
-<p align="center"><img src="screenshots/10-rewrite.jpg" alt="Rewrite Rules" width="45%"></p>
+<p align="center"><b>Capture Records &nbsp;·&nbsp; Rewrite Rules</b></p>
+<p align="center"><img src="screenshots/15-records.jpg" alt="Capture Records" width="45%"> <img src="screenshots/16-rewrite.jpg" alt="Rewrite Rules" width="45%"></p>
 
 ## Features
 
@@ -31,7 +25,8 @@ Author: Yue · Official QQ group: 565310763
 - Request/response details: overview, raw, parameters, headers, cookies, formatted bodies (JSON/XML/CSS/JS/HTML/Raw/Hex), code generation in multiple languages
 - Rewrite rules: matching, per-side request/response editing, header/body replacement, redirects, Map Remote/Local, blocking, network throttling, script DSL, breakpoints
 - API collections: manual sending, environments, Postman/HAR import/export, cURL import
-- Local MCP server: Streamable HTTP + legacy SSE, no token by default (optional token), background keep-alive with watchdog revival, so AI assistants can inspect records, edit rules, and control capture
+- Local MCP server: Streamable HTTP + legacy SSE, loopback-only by default, no token by default (optional token, optional read-only mode), background keep-alive with watchdog revival, so AI assistants can inspect records, edit rules, and control capture
+- HAR export masks Authorization/Cookie and other sensitive headers by default (toggleable)
 - Block management: block by domain and by CSS/JS/image/font/media type
 - SSE stream digest and Chat bubble view
 - Certificate management: on-device CA, user certificate install, Root/Magisk system certificate (coexistence module)
