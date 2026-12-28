@@ -49,4 +49,4 @@ Requires Android SDK build-tools 35.0.0, platform android-36, and BouncyCastle j
 
 ## License
 
-Apache-2.0, see LICENSE. Some feature ideas reference the open-source ProxyPin project (Apache-2.0); implementation is independent.
+GPL-3.0, see LICENSE. Some feature ideas reference the open-source ProxyPin project (GPL-3.0); implementation is independent.
